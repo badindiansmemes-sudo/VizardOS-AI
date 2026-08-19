@@ -1,0 +1,38 @@
+# Auto-Clipper Pro — dependency list
+# Install with: pip install -r requirements.txt
+#
+# CUDA note: install PyTorch with CUDA *before* running pip install here.
+#   pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
+# Then install the rest:
+#   pip install -r requirements.txt
+
+# UI
+gradio>=4.29.0
+gradio-client>=0.16.0
+
+# Downloading
+yt-dlp>=2024.4.9
+
+# Transcription (Whisper)
+faster-whisper>=1.0.1
+
+# Video / audio processing
+ffmpeg-python>=0.2.0
+pydub>=0.25.1
+opencv-python>=4.9.0.80
+
+# Text / NLP (keyword extraction)
+rake-nltk>=1.0.6
+nltk>=3.8.1
+
+# Image processing
+Pillow>=10.3.0
+
+# Utilities (usually already installed)
+numpy>=1.26.0
+python-dotenv>=1.0.0
+
+# AI Director (Groq/Llama — story-aware clip selection + AI titles)
+# Requires GROQ_API_KEY set as an environment variable. Falls back to the
+# math-only pipeline automatically if this key/package is missing.
+groq>=0.11.0

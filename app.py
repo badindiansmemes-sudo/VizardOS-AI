@@ -1,0 +1,1110 @@
+"""
+app.py — Auto-Clipper Pro Max | Built by Vansh Goyal  (v6)
+
+New in v6:
+  • AI DIRECTOR (Groq / Llama 3.3) — the pipeline now understands the video
+    instead of just measuring word-density. When GROQ_API_KEY is set, the
+    AI reads the whole transcript, picks the moments that work as a
+    standalone hook → build-up → payoff story, and writes real Hindi
+    clickbait titles + SEO tags + a "why this hooks viewers" line for each
+    clip in one pass (ai_director.py). Falls back to the old math pipeline
+    (clipper.py + template titles in analytics.py) automatically if the
+    key/package is missing or the API call fails — nothing breaks offline.
+  • AUTO JUMP-CUTS (jump_cutter.py) — silence gaps and filler words
+    ("matlab", "umm", "actually" …) are detected from the existing
+    word-level timestamps and trimmed out before the crop/subtitle steps,
+    with subtitle timing automatically remapped onto the tightened clip.
+
+Previous changes (v5):
+  • VANSH GOYAL SPECIAL EDITION BRANDING
+  • DUPLICATE VIDEO GUARD — processed_history.json tracks every processed
+    video.  Pipeline aborts with a Hinglish warning before wasting bandwidth
+    on a URL that has already been clipped.
+  • 5 CLIPS PER RUN — NUM_CLIPS raised from 3 to 5 for more content output.
+  • AUTO-TRANSITIONS + QUALITY BOOST — every clip gets a 0.2 s fade-in,
+    0.2 s fade-out, unsharp HDR sharpening, and saturation/contrast lift
+    baked into the final polish pass (video_editor.apply_final_polish).
+
+Previous changes (v4):
+  • DUAL-MODE INPUT — "📌 Manual Link" and "🔍 Auto-Search" with yt-dlp's
+    ytsearch1: protocol for keyword-based auto-download.
+  • YOLO SPORTS TRACKER — YOLOv8n + ByteTrack sniper-lock dynamic 9:16 crop.
+
+Pipeline:
+  [Duplicate guard] → Download → Transcribe → Top-5 Clip Selection
+    → Per-clip analytics → Build 5 clips → Record to history → Display
+
+Run:
+  python app.py
+"""
+
+import env_bootstrap  # noqa: F401 — MUST be the very first import. Redirects
+                       # every model/cache download (Whisper, YOLO, NLTK,
+                       # PyTorch) off the C: drive, and registers the pip
+                       # nvidia-cublas/cudnn DLL folders for GPU transcription,
+                       # before those libraries get a chance to load without it.
+from dotenv import load_dotenv
+load_dotenv()  # Load GROQ_API_KEY (and any other secrets) from .env
+
+import os
+import torch  # MUST be first import — pins PyTorch's cuDNN DLLs before
+              # ctranslate2/faster-whisper (prevents cudnnGetLibConfig 127)
+import asyncio
+import tempfile
+import time
+import traceback
+from datetime import datetime
+
+# ---------------------------------------------------------------------------
+# Redirect ALL temporary files to the D: drive project folder.
+# Must be set before any downstream module (video_editor, transcriber, etc.)
+# calls tempfile.mkdtemp() so every temp write goes to D: not C:System.
+# ---------------------------------------------------------------------------
+_LOCAL_TEMP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "temp")
+os.makedirs(_LOCAL_TEMP, exist_ok=True)
+tempfile.tempdir = _LOCAL_TEMP
+
+import gradio as gr
+
+from downloader   import download_video, fetch_video_info, load_history, record_processed, find_fresh_search_target
+from transcriber  import transcribe, transcribe_with_groq, transcribe_with_hf_space, unload_model
+from clipper      import find_top_clips
+from video_editor import build_all_clips
+from analytics    import (
+    clip_analytics,
+    format_score_breakdown,
+    extract_thumbnail_color,
+)
+from thumbnail_generator import generate_thumbnail
+import ai_director
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+OUTPUT_DIR = os.path.join(os.path.dirname(__file__), "output")
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+_ENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+
+NUM_CLIPS = 5
+
+GROQ_CLOUD_MODEL = "Groq Cloud (Fast, Needs API Key)"
+HF_SPACE_MODEL   = "HF Space Cloud (100% Free, Zero VRAM)"
+LOCAL_MODEL_MAP = {
+    "base (Local)":   "base",
+    "small (Local)":  "small",
+    "medium (Local)": "medium",
+}
+
+# "Auto" is intentionally gone — only these two are legal
+LANG_OPTIONS = ["Hindi", "English (Translate)"]
+
+VIBE_OPTIONS = [
+    "🚀 General Viral",
+    "🗿 Sigma / Motivational",
+    "😂 Comedy / Roast",
+    "🧠 Educational / Podcast",
+]
+
+
+def _persist_groq_key(api_key: str) -> None:
+    """Set GROQ_API_KEY in the process env and upsert it into the root .env file."""
+    api_key = (api_key or "").strip()
+    if not api_key:
+        return
+    os.environ["GROQ_API_KEY"] = api_key
+
+    lines: list[str] = []
+    if os.path.isfile(_ENV_PATH):
+        with open(_ENV_PATH, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+
+    key_line = f"GROQ_API_KEY={api_key}"
+    updated = False
+    for i, line in enumerate(lines):
+        if line.strip().startswith("GROQ_API_KEY="):
+            lines[i] = key_line
+            updated = True
+            break
+    if not updated:
+        lines.append(key_line)
+
+    with open(_ENV_PATH, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines).rstrip() + "\n")
+    print("[App] ✅ GROQ_API_KEY saved to .env")
+
+# ---------------------------------------------------------------------------
+# _emit helper
+# ---------------------------------------------------------------------------
+# Outputs wired to run_btn.click (27 total):
+#   [0]      status_box
+#   [1-5]    video_out_1 … video_out_5
+#   [6-10]   thumb_out_1 … thumb_out_5
+#   [11-15]  score_out_1 … score_out_5
+#   [16-20]  tags_out_1  … tags_out_5
+#   [21-25]  titles_out_1 … titles_out_5
+#   [26]     color_out
+# ---------------------------------------------------------------------------
+
+_BLANK_VIDEOS  = (None, None, None, None, None)
+_BLANK_THUMBS  = (None, None, None, None, None)
+_BLANK_STRINGS = ("", "", "", "", "")
+
+_PAD_V = [None] * NUM_CLIPS
+_PAD_S = [""]   * NUM_CLIPS
+
+
+def _emit(
+    status: str,
+    videos:  tuple = _BLANK_VIDEOS,
+    thumbs:  tuple = _BLANK_THUMBS,
+    scores:  tuple = _BLANK_STRINGS,
+    tags:    tuple = _BLANK_STRINGS,
+    titles:  tuple = _BLANK_STRINGS,
+    color:   str   = "",
+) -> tuple:
+    """
+    Pack all 27 outputs into a single tuple every yield must return.
+
+    Layout:
+      [0]      status_box
+      [1-5]    video_out_1 … video_out_5
+      [6-10]   thumb_out_1 … thumb_out_5
+      [11-15]  score_out_1 … score_out_5
+      [16-20]  tags_out_1  … tags_out_5
+      [21-25]  titles_out_1 … titles_out_5
+      [26]     color_out
+    """
+    v  = (list(videos) + _PAD_V)[:NUM_CLIPS]
+    th = (list(thumbs) + _PAD_V)[:NUM_CLIPS]
+    s  = (list(scores) + _PAD_S)[:NUM_CLIPS]
+    tg = (list(tags)   + _PAD_S)[:NUM_CLIPS]
+    ti = (list(titles) + _PAD_S)[:NUM_CLIPS]
+    return (status, *v, *th, *s, *tg, *ti, color)
+
+
+# ---------------------------------------------------------------------------
+# Pipeline
+# ---------------------------------------------------------------------------
+
+def run_pipeline(
+    mode:                str,   # "📌 Manual Link" or "🔍 Auto-Search"
+    url:                 str,
+    keyword:             str,
+    clip_duration:       int,
+    model_size:          str,
+    subtitle_lang:       str,
+    vibe:                str,
+    subtitle_style:      str,
+    groq_api_key:        str,
+    enable_face_crop:    bool,
+    enable_subtitles:    bool,
+    enable_emoji:        bool,
+    enable_sfx:          bool,
+    enable_progress_bar: bool,
+    enable_jump_cuts:    bool,
+    enable_ai_director:  bool,
+    progress: gr.Progress = gr.Progress(track_tqdm=True),
+):
+    """
+    Full pipeline — streams 27-tuple updates to the Gradio UI.
+
+    Each yield is one _emit() call so the exact same tuple structure is
+    always returned, regardless of which stage we're at.
+
+    mode == "📌 Manual Link" → uses `url` directly.
+    mode == "🔍 Auto-Search" → builds "ytsearch1:<keyword>" inside downloader.py.
+    """
+    # ── Persist / hot-swap Groq API key from the UI ───────────────────────────
+    if groq_api_key and groq_api_key.strip():
+        _persist_groq_key(groq_api_key)
+
+    # ── Resolve the input source depending on mode ───────────────────────────
+    is_search = (mode == "🔍 Auto-Search")
+
+    if is_search:
+        query = keyword.strip()
+        if not query:
+            yield _emit("❌ Please enter a search keyword.")
+            return
+        source = None   # will be resolved below
+    else:
+        source = url.strip()
+        if not source:
+            yield _emit("❌ Please enter a valid URL.")
+            return
+
+    try:
+        # ── 0. Duplicate guard (+ smart Auto-Search bypass) ──────────────────
+        progress(0.02, desc="Checking duplicate guard …")
+
+        if is_search:
+            yield _emit(
+                f"🔍 Searching YouTube for \"{query}\" — scanning top 30 results "
+                "and skipping already-processed videos …"
+            )
+            try:
+                source, video_id, _peek_title = find_fresh_search_target(query)
+                yield _emit(
+                    f"✅ Fresh video found: \"{_peek_title}\"\n"
+                    f"   ID: {video_id}  |  URL: {source}"
+                )
+            except RuntimeError as exc:
+                if "ALL_PROCESSED" in str(exc):
+                    yield _emit(
+                        "⚠️  Vansh Bhai, is keyword ki top 30 videos aap already "
+                        "use kar chuke ho! Naya keyword dalo. 🙏"
+                    )
+                else:
+                    yield _emit(f"❌ Search failed: {exc}")
+                return
+        else:
+            yield _emit("🔍 Resolving video ID — checking duplicate history …")
+            video_id, _peek_title = fetch_video_info(source)
+            history = load_history()
+
+            if video_id in history:
+                entry = history[video_id]
+                yield _emit(
+                    "⚠️  Vansh Bhai, yeh video aap pehle hi process kar chuke ho!\n\n"
+                    f"   Title        : {entry.get('title', _peek_title)}\n"
+                    f"   Processed on : {entry.get('processed_at', 'unknown')}\n\n"
+                    "   Duplicate upload se bachne ke liye pipeline stopped.\n"
+                    "   Koi aur video try karo! 🙏"
+                )
+                return
+
+            yield _emit(f"✅ No duplicate found for: \"{_peek_title}\"  (id={video_id})")
+
+        # ── 1. Download ─────────────────────────────────────────────────────
+        progress(0.05, desc="Downloading video …")
+        yield _emit("⏳ Downloading video …")
+
+        t0                    = time.time()
+        video_path, vid_title = download_video(source)
+        elapsed               = round(time.time() - t0, 1)
+        yield _emit(
+            f"✅ Downloaded in {elapsed}s\n"
+            f"   Title : {vid_title}\n"
+            f"   File  : {os.path.basename(video_path)}"
+        )
+
+        # ── 2. Transcribe (Groq / HF Space / local faster-whisper) ─────────
+        progress(0.15, desc="Transcribing audio …")
+        use_groq  = (model_size == GROQ_CLOUD_MODEL)
+        use_hf    = (model_size == HF_SPACE_MODEL)
+
+        if use_groq:
+            yield _emit(
+                f"⏳ Transcribing via Groq Cloud (whisper-large-v3)  "
+                f"[output lang: {subtitle_lang}] …"
+            )
+        elif use_hf:
+            yield _emit(
+                f"⏳ Transcribing via HF Space Cloud (free Whisper, zero VRAM)  "
+                f"[output lang: {subtitle_lang}] …"
+            )
+        else:
+            yield _emit(
+                f"⏳ Transcribing locally with '{model_size}'  "
+                f"[output lang: {subtitle_lang}]  ·  Urdu auto-detection DISABLED …"
+            )
+
+        t0 = time.time()
+        if use_groq:
+            transcript = transcribe_with_groq(
+                video_path,
+                subtitle_lang = subtitle_lang,
+            )
+        elif use_hf:
+            transcript = transcribe_with_hf_space(
+                video_path,
+                subtitle_lang = subtitle_lang,
+            )
+        else:
+            local_model = LOCAL_MODEL_MAP.get(
+                model_size,
+                model_size.replace(" (Local)", ""),
+            )
+            transcript = transcribe(
+                video_path,
+                model_size    = local_model,
+                subtitle_lang = subtitle_lang,
+            )
+            # Release GPU memory — everything downstream is CPU-only
+            unload_model()
+
+        elapsed    = round(time.time() - t0, 1)
+        word_count = len(transcript["full_text"].split())
+        reported   = transcript["language"]
+        if use_groq:
+            backend = "Groq whisper-large-v3"
+        elif use_hf:
+            backend = "HF Whisper Space"
+        else:
+            backend = "faster-whisper"
+        yield _emit(
+            f"✅ Transcribed in {elapsed}s — {word_count} words  "
+            f"({backend} reported lang='{reported}')"
+        )
+
+        # ── 3. Top-N clip selection — AI Director first, math fallback ───────
+        progress(0.30, desc="Finding the best moments …")
+
+        ai_clips = None
+        if enable_ai_director:
+            yield _emit(
+                f"🤖 Asking AI Director (Groq/Llama) for \"{vibe}\" moments …"
+            )
+            ai_clips = ai_director.ai_select_and_refine_clips(
+                transcript,
+                clip_duration=clip_duration,
+                top_n=NUM_CLIPS,
+                vibe=vibe,
+            )
+
+        if ai_clips:
+            top_clips = [(c["start"], c["end"], c["virality_score"] / 100.0) for c in ai_clips]
+            ai_meta_by_index = {i: c for i, c in enumerate(ai_clips)}
+            summary = "  |  ".join(
+                f"#{i+1} {c['start']:.1f}→{c['end']:.1f}s (AI score={c['virality_score']})"
+                for i, c in enumerate(ai_clips)
+            )
+            yield _emit(f"✅ AI Director picked {len(ai_clips)} clips:  {summary}")
+        else:
+            ai_meta_by_index = {}
+            if enable_ai_director:
+                yield _emit("⚠️  AI Director unavailable/failed — using math-only scoring instead …")
+            yield _emit("⏳ Sliding-window score: dialogue density + hook words …")
+            top_clips = find_top_clips(
+                transcript,
+                clip_duration = clip_duration,
+                top_n         = NUM_CLIPS,
+            )
+            summary = "  |  ".join(
+                f"#{i+1} {s:.1f}→{e:.1f}s (score={sc:.2f})"
+                for i, (s, e, sc) in enumerate(top_clips)
+            )
+            yield _emit(f"✅ Top {len(top_clips)} clips:  {summary}")
+
+        # ── 4. Per-clip analytics ───────────────────────────────────────────
+        progress(0.42, desc="Running per-clip analytics …")
+        yield _emit(
+            f"⏳ Computing viral score, tags & titles for each clip "
+            f"(strictly from that clip's own transcript window) …"
+        )
+
+        per_clip: list[dict] = []
+        for i, (clip_start, clip_end, _) in enumerate(top_clips):
+            # Math breakdown (WPM/density/hooks/clarity) always computed —
+            # it's what the numeric "Viral Score Breakdown" box shows.
+            ca = clip_analytics(transcript, clip_start, clip_end)
+
+            ai_meta = ai_meta_by_index.get(i)
+            if ai_meta and ai_meta.get("titles"):
+                # AI Director already wrote titles/tags/reasoning for this clip.
+                ca["tags"]     = ai_meta["tags"] or ca["tags"]
+                ca["titles"]   = ai_meta["titles"]
+                ca["tags_display"]   = (
+                    "  ".join(f"#{t.replace(' ', '')}" for t in ca["tags"])
+                    if ca["tags"] else ca["tags_display"]
+                )
+                ca["titles_display"] = "\n".join(f"{j+1}.  {t}" for j, t in enumerate(ca["titles"]))
+                if ai_meta.get("reasoning"):
+                    ca["titles_display"] += f"\n\n🤖 {ai_meta['reasoning']}"
+            elif enable_ai_director and not ai_clips:
+                # AI Director failed at the selection stage — still try a
+                # lighter per-clip AI title pass on the math-chosen window.
+                ai_titles = ai_director.ai_titles_tags_for_clip(ca["clip_text"])
+                if ai_titles:
+                    ca["titles"] = ai_titles["titles"]
+                    if ai_titles.get("tags"):
+                        ca["tags"] = ai_titles["tags"]
+                        ca["tags_display"] = "  ".join(f"#{t.replace(' ', '')}" for t in ca["tags"])
+                    ca["titles_display"] = "\n".join(f"{j+1}.  {t}" for j, t in enumerate(ca["titles"]))
+
+            per_clip.append(ca)
+            print(
+                f"[Analytics] Clip #{i+1}: score={ca['score']}/100  "
+                f"tags={ca['tags']}  "
+                f"words={len(ca['clip_text'].split())}"
+            )
+
+        from analytics import _ZERO_BREAKDOWN
+        while len(per_clip) < NUM_CLIPS:
+            per_clip.append({
+                "score":          0,
+                "label":          "— Not enough content —",
+                "breakdown":      dict(_ZERO_BREAKDOWN),
+                "tags":           [],
+                "tags_display":   "(clip not available)",
+                "titles":         [],
+                "titles_display": "(clip not available)",
+                "clip_text":      "",
+            })
+        while len(top_clips) < NUM_CLIPS:
+            top_clips.append((0.0, 0.0, 0.0))
+
+        score_strs = tuple(
+            format_score_breakdown(
+                per_clip[i], i + 1,
+                top_clips[i][0], top_clips[i][1]
+            )
+            for i in range(NUM_CLIPS)
+        )
+        tags_strs   = tuple(per_clip[i]["tags_display"]   for i in range(NUM_CLIPS))
+        titles_strs = tuple(per_clip[i]["titles_display"] for i in range(NUM_CLIPS))
+
+        thumb_color = extract_thumbnail_color(
+            video_path, at_second=top_clips[0][0] + 1.0
+        )
+        color_html  = _color_swatch(thumb_color)
+
+        yield _emit(
+            f"✅ Analytics done  —  Clip scores: "
+            + " | ".join(f"#{i+1} {per_clip[i]['score']}/100" for i in range(min(len(per_clip), NUM_CLIPS))),
+            scores = score_strs,
+            tags   = tags_strs,
+            titles = titles_strs,
+            color  = color_html,
+        )
+
+        # ── 5. Build all clips (process-isolated) ───────────────────────────
+        progress(0.55, desc="Building clips …")
+        yield _emit(
+            f"⏳ Building {len(top_clips)} clips "
+            f"(subtitle style: {subtitle_style}) …",
+            scores = score_strs,
+            tags   = tags_strs,
+            titles = titles_strs,
+            color  = color_html,
+        )
+
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        t0 = time.time()
+
+        # Pre-screen clips: any slot where start == end (zero-duration padding
+        # inserted when the source is too short) is skipped outright — no
+        # subprocess spawned, no YOLO/FFmpeg initialised.
+        valid_clips:   list = []
+        skipped_slots: set  = set()
+        for i, (s, e, sc) in enumerate(top_clips):
+            if e <= s:
+                print(f"[App] Skipping Clip {i+1} — source video too short "
+                      f"(start={s:.1f}s == end={e:.1f}s).")
+                skipped_slots.add(i)
+            else:
+                valid_clips.append((s, e, sc))
+
+        built_paths = build_all_clips(
+            source_video        = video_path,
+            clips               = valid_clips,
+            transcript          = transcript,
+            enable_face_crop    = enable_face_crop,
+            enable_subtitles    = enable_subtitles,
+            enable_sfx          = enable_sfx,
+            enable_progress_bar = enable_progress_bar,
+            enable_jump_cuts    = enable_jump_cuts,
+            use_emoji           = enable_emoji,
+            subtitle_style      = subtitle_style,
+            timestamp           = ts,
+        )
+
+        # Re-expand to NUM_CLIPS, re-inserting None for every skipped slot
+        paths: list = []
+        built_iter  = iter(built_paths)
+        for i in range(NUM_CLIPS):
+            if i in skipped_slots:
+                paths.append(None)
+            else:
+                paths.append(next(built_iter, None))
+        elapsed = round(time.time() - t0, 1)
+
+        # Sanitise paths — reject None, missing files, and 0-byte stubs so
+        # Gradio never receives an unplayable file into gr.Video.
+        paths = [
+            p if (p and os.path.isfile(p) and os.path.getsize(p) > 0) else None
+            for p in paths
+        ]
+        while len(paths) < NUM_CLIPS:
+            paths.append(None)
+
+        ok = sum(1 for p in paths if p is not None)
+
+        # ── 6. Auto-thumbnails ──────────────────────────────────────────────
+        progress(0.92, desc="Generating auto-thumbnails …")
+        yield _emit(
+            f"⏳ Generating auto-thumbnails for {ok} clips …",
+            videos = tuple(paths[:NUM_CLIPS]),
+            scores = score_strs,
+            tags   = tags_strs,
+            titles = titles_strs,
+            color  = color_html,
+        )
+
+        thumb_paths: list = []
+        for i in range(NUM_CLIPS):
+            clip_start, clip_end, _ = top_clips[i]
+            if i in skipped_slots or clip_end <= clip_start:
+                thumb_paths.append(None)
+                continue
+            titles_list = per_clip[i].get("titles") or []
+            title_text  = titles_list[0] if titles_list else f"Clip {i+1}"
+            thumb_out   = os.path.join(OUTPUT_DIR, f"thumb{i+1}_{ts}.jpg")
+            thumb_path  = generate_thumbnail(
+                video_path  = video_path,
+                clip_start  = clip_start,
+                clip_end    = clip_end,
+                title_text  = title_text,
+                out_path    = thumb_out,
+                accent_hex  = thumb_color if thumb_color else "#FFD60A",
+            )
+            thumb_paths.append(thumb_path)
+
+        while len(thumb_paths) < NUM_CLIPS:
+            thumb_paths.append(None)
+
+        if ok > 0:
+            record_processed(video_id, vid_title)
+            print(f"[App] Recorded to history: {video_id!r} → {vid_title!r}")
+
+        thumbs_ok = sum(1 for p in thumb_paths if p is not None)
+        progress(1.0, desc="Done!")
+        yield _emit(
+            f"✅ All done in {elapsed}s — {ok}/{NUM_CLIPS} clips rendered, "
+            f"{thumbs_ok}/{NUM_CLIPS} thumbnails generated.\n"
+            f"   📝 Saved to processed_history.json (won't be processed twice).",
+            videos = tuple(paths[:NUM_CLIPS]),
+            thumbs = tuple(thumb_paths[:NUM_CLIPS]),
+            scores = score_strs,
+            tags   = tags_strs,
+            titles = titles_strs,
+            color  = color_html,
+        )
+
+    except BaseException as exc:
+        # Catches both normal Exception and OS-level BaseException subclasses
+        # (WinError 1455, MemoryError) that would otherwise kill the Gradio
+        # worker thread and take the server down.
+        err_msg = (
+            f"❌ Error: {exc}\n\n{traceback.format_exc()}"
+            if not isinstance(exc, (MemoryError, OSError))
+            else f"💥 Fatal OS error — server kept alive. Restart the run.\n\n{traceback.format_exc()}"
+        )
+        print(f"[App] Pipeline error: {exc}")
+        try:
+            yield _emit(err_msg)
+        except Exception:
+            pass   # generator may already be exhausted; nothing more to do
+
+
+# ---------------------------------------------------------------------------
+# UI helpers
+# ---------------------------------------------------------------------------
+
+def _color_swatch(hex_color: str) -> str:
+    """Render a coloured circle + hex code as an HTML snippet."""
+    if not hex_color or not hex_color.startswith("#"):
+        return ""
+    return (
+        f'<div style="display:flex;align-items:center;gap:10px;'
+        f'padding:10px 14px;border-radius:10px;'
+        f'background:#1a1a2e;border:1px solid #3f3f5a;width:fit-content;">'
+        f'<div style="width:34px;height:34px;border-radius:50%;'
+        f'background:{hex_color};border:2px solid #6366f1;flex-shrink:0;"></div>'
+        f'<span style="font-family:monospace;font-size:1.05rem;'
+        f'color:#e2e8f0;letter-spacing:0.06em;">{hex_color}</span>'
+        f'</div>'
+    )
+
+
+# ---------------------------------------------------------------------------
+# Gradio layout
+# ---------------------------------------------------------------------------
+
+CSS = """
+footer { display: none !important; }
+
+/* ── Brand header ── */
+#brand-header {
+    text-align: center;
+    padding: 18px 0 8px;
+    border-bottom: 1px solid #2e2e4a;
+    margin-bottom: 12px;
+}
+#brand-header h1 {
+    font-size: 2rem;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    background: linear-gradient(135deg, #a78bfa 0%, #6366f1 50%, #818cf8 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+}
+
+/* ── Settings panel ── */
+.settings-panel {
+    background: #0f0f1e;
+    border: 1px solid #3f3f5a;
+    border-radius: 14px;
+    padding: 16px;
+}
+
+/* ── Guide tab ── */
+.guide-tab .prose { max-width: 900px; line-height: 1.75; }
+.guide-tab h2 { color: #c4b5fd; margin-top: 1.5em; }
+.guide-tab h3 { color: #a5b4fc; margin-top: 1.2em; }
+.guide-tab li { margin-bottom: 0.4em; }
+
+/* ── Status log ── */
+#status-box textarea {
+    font-family: 'JetBrains Mono', 'Fira Code', monospace;
+    font-size: 0.80rem;
+    line-height: 1.65;
+}
+
+/* ── Analytics textboxes — monospace, support Devanagari via system fonts ── */
+.analytics-box textarea {
+    font-family: 'Noto Sans Devanagari', 'Mangal', 'JetBrains Mono',
+                 'Fira Code', monospace;
+    font-size: 0.90rem;
+    line-height: 1.65;
+}
+
+/* ── Horizontal clip rows ── */
+.clip-row {
+    border: 1px solid #3f3f5a;
+    border-radius: 14px;
+    padding: 16px;
+    margin-bottom: 18px;
+    background: #0f0f1e;
+    align-items: flex-start !important;
+}
+
+.clip-video-col {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+}
+
+.clip-analytics-col {
+    padding-left: 12px;
+    border-left: 2px solid #2e2e4a;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.section-header {
+    border-top: 1px solid #2e2e4a;
+    padding-top: 10px;
+    margin-top: 6px;
+}
+
+.toggle-row label { font-size: 0.88rem; }
+
+#mode-radio {
+    background: #0f0f1e;
+    border: 1px solid #3f3f5a;
+    border-radius: 10px;
+    padding: 10px 14px;
+    margin-bottom: 4px;
+}
+#mode-radio .wrap { gap: 24px; }
+#mode-radio label { font-size: 0.95rem; font-weight: 600; }
+
+.rank-badge {
+    display: inline-block;
+    padding: 3px 12px;
+    border-radius: 99px;
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    margin-bottom: 4px;
+}
+"""
+
+
+THEME = gr.themes.Soft(
+    primary_hue   = gr.themes.colors.violet,
+    secondary_hue = gr.themes.colors.indigo,
+    neutral_hue   = gr.themes.colors.slate,
+    font          = [gr.themes.GoogleFont("Inter"), "ui-sans-serif", "system-ui"],
+)
+
+
+with gr.Blocks(title="VizardOS AI") as demo:
+
+    # ── Brand header (above tabs) ────────────────────────────────────────────
+    gr.Markdown(
+        "# ✂️ VizardOS AI - The Ultimate Open-Source Shorts Generator",
+        elem_id="brand-header",
+    )
+
+    with gr.Tab("🎬 VizardOS Studio"):
+
+        with gr.Row():
+            # ── Left: video input + generate (prominent) ───────────────────────
+            with gr.Column(scale=2):
+
+                mode_radio = gr.Radio(
+                    choices = ["📌 Manual Link", "🔍 Auto-Search"],
+                    value   = "📌 Manual Link",
+                    label   = "Input Mode",
+                    info    = (
+                        "Manual Link — paste a direct YouTube / Reels URL.  "
+                        "Auto-Search — type a topic and let yt-dlp find the top YouTube result."
+                    ),
+                    elem_id = "mode-radio",
+                )
+
+                url_input = gr.Textbox(
+                    label       = "YouTube / Instagram Reels URL",
+                    placeholder = "https://www.youtube.com/watch?v=...",
+                    lines       = 2,
+                    visible     = True,
+                )
+                keyword_input = gr.Textbox(
+                    label       = "Search Keyword",
+                    placeholder = "Enter topic e.g., viral kids cartoon or stock market facts",
+                    lines       = 2,
+                    visible     = False,
+                    info        = "yt-dlp will search YouTube and auto-download the #1 result.",
+                )
+
+                clip_dur_slider = gr.Slider(
+                    minimum = 30, maximum = 60, value = 45, step = 5,
+                    label   = "Clip Length (seconds)",
+                )
+
+                run_btn = gr.Button(
+                    "🚀  Generate Top 5 Clips",
+                    variant = "primary",
+                    size    = "lg",
+                )
+
+                status_box = gr.Textbox(
+                    label="Pipeline Status",
+                    interactive=False,
+                    lines=4,
+                    elem_id="status-box",
+                )
+
+            # ── Right: settings stacked neatly ─────────────────────────────────
+            with gr.Column(scale=1, elem_classes=["settings-panel"]):
+
+                gr.Markdown("### ⚙️ Settings")
+
+                groq_key_box = gr.Textbox(
+                    label       = "Groq API Key",
+                    type        = "password",
+                    value       = os.environ.get("GROQ_API_KEY", ""),
+                    placeholder = "gsk_…",
+                    info        = "Required for Groq Cloud transcription & AI Director. Saved to .env on run.",
+                )
+
+                model_radio = gr.Radio(
+                    choices = [
+                        GROQ_CLOUD_MODEL,
+                        HF_SPACE_MODEL,
+                        "base (Local)",
+                        "small (Local)",
+                        "medium (Local)",
+                    ],
+                    value   = GROQ_CLOUD_MODEL,
+                    label   = "Transcription Model",
+                    info    = "Groq Cloud = zero VRAM · HF Space = free · Local = offline",
+                )
+
+                vibe_dropdown = gr.Dropdown(
+                    choices = VIBE_OPTIONS,
+                    value   = "🚀 General Viral",
+                    label   = "Content Vibe",
+                    info    = "AI Director prioritises moments that match this tone.",
+                )
+
+                subtitle_style = gr.Radio(
+                    choices = ["Classic Static", "MrBeast Dynamic"],
+                    value   = "MrBeast Dynamic",
+                    label   = "Subtitle Style",
+                )
+
+                lang_dropdown = gr.Dropdown(
+                    choices = LANG_OPTIONS,
+                    value   = "Hindi",
+                    label   = "Subtitle / Transcript Language",
+                    info    = (
+                        "Hindi → Devanagari output  |  "
+                        "English (Translate) → Hindi audio to English text"
+                    ),
+                )
+
+        gr.Markdown("### ⚙️ Feature Toggles", elem_classes=["section-header"])
+        with gr.Row(elem_classes=["toggle-row"]):
+            face_crop_cb    = gr.Checkbox(value=True,  label="🏃 YOLOv8 Sports Tracking (Dynamic 9:16)")
+            subtitles_cb    = gr.Checkbox(value=True,  label="💬 Burn Subtitles")
+            emoji_cb        = gr.Checkbox(value=True,  label="😄 Emoji Injection")
+            sfx_cb          = gr.Checkbox(value=True,  label="🔊 Local SFX Overlay")
+            progress_bar_cb = gr.Checkbox(value=True,  label="📊 TikTok Progress Bar")
+        with gr.Row(elem_classes=["toggle-row"]):
+            jumpcut_cb      = gr.Checkbox(value=True,  label="✂️ Auto Jump-Cuts (trim silence & filler words)")
+            ai_director_cb  = gr.Checkbox(
+                value=True,
+                label="🤖 AI Director (Groq — story-aware clip picks + AI titles)",
+                info="Needs GROQ_API_KEY (UI field or .env). Falls back to math-only if unavailable.",
+            )
+
+        # Toggle URL ↔ Keyword input when the mode radio changes
+        def _on_mode_change(mode: str):
+            is_search = (mode == "🔍 Auto-Search")
+            return (
+                gr.update(visible=not is_search),
+                gr.update(visible=is_search),
+            )
+
+        mode_radio.change(
+            fn      = _on_mode_change,
+            inputs  = [mode_radio],
+            outputs = [url_input, keyword_input],
+        )
+
+        # ── Generated clips & analytics (full width below the input row) ───────
+        gr.Markdown("### 📽️ Generated Clips & Per-Clip Analytics",
+                    elem_classes=["section-header"])
+
+        with gr.Row(elem_classes=["clip-row"]):
+            with gr.Column(scale=1, elem_classes=["clip-video-col"]):
+                gr.HTML(
+                    '<div class="rank-badge" style="background:#6366f1;color:#fff;">'
+                    '🥇 CLIP #1 — BEST SCORE</div>'
+                )
+                video_out_1 = gr.Video(label="", interactive=False)
+                thumb_out_1 = gr.Image(label="Auto Thumbnail", interactive=False)
+            with gr.Column(scale=2, elem_classes=["clip-analytics-col"]):
+                score_out_1 = gr.Textbox(
+                    label        = "📈 Viral Score Breakdown",
+                    interactive  = False,
+                    lines        = 8,
+                    elem_classes = ["analytics-box"],
+                )
+                tags_out_1 = gr.Textbox(
+                    label        = "🏷️ SEO Keywords",
+                    interactive  = False,
+                    lines        = 2,
+                    elem_classes = ["analytics-box"],
+                )
+                titles_out_1 = gr.Textbox(
+                    label        = "🎯 Clickbait Titles (Hindi)",
+                    interactive  = False,
+                    lines        = 5,
+                    elem_classes = ["analytics-box"],
+                )
+
+        with gr.Row(elem_classes=["clip-row"]):
+            with gr.Column(scale=1, elem_classes=["clip-video-col"]):
+                gr.HTML(
+                    '<div class="rank-badge" style="background:#8b5cf6;color:#fff;">'
+                    '🥈 CLIP #2</div>'
+                )
+                video_out_2 = gr.Video(label="", interactive=False)
+                thumb_out_2 = gr.Image(label="Auto Thumbnail", interactive=False)
+            with gr.Column(scale=2, elem_classes=["clip-analytics-col"]):
+                score_out_2 = gr.Textbox(
+                    label        = "📈 Viral Score Breakdown",
+                    interactive  = False,
+                    lines        = 8,
+                    elem_classes = ["analytics-box"],
+                )
+                tags_out_2 = gr.Textbox(
+                    label        = "🏷️ SEO Keywords",
+                    interactive  = False,
+                    lines        = 2,
+                    elem_classes = ["analytics-box"],
+                )
+                titles_out_2 = gr.Textbox(
+                    label        = "🎯 Clickbait Titles (Hindi)",
+                    interactive  = False,
+                    lines        = 5,
+                    elem_classes = ["analytics-box"],
+                )
+
+        with gr.Row(elem_classes=["clip-row"]):
+            with gr.Column(scale=1, elem_classes=["clip-video-col"]):
+                gr.HTML(
+                    '<div class="rank-badge" style="background:#a78bfa;color:#fff;">'
+                    '🥉 CLIP #3</div>'
+                )
+                video_out_3 = gr.Video(label="", interactive=False)
+                thumb_out_3 = gr.Image(label="Auto Thumbnail", interactive=False)
+            with gr.Column(scale=2, elem_classes=["clip-analytics-col"]):
+                score_out_3 = gr.Textbox(
+                    label        = "📈 Viral Score Breakdown",
+                    interactive  = False,
+                    lines        = 8,
+                    elem_classes = ["analytics-box"],
+                )
+                tags_out_3 = gr.Textbox(
+                    label        = "🏷️ SEO Keywords",
+                    interactive  = False,
+                    lines        = 2,
+                    elem_classes = ["analytics-box"],
+                )
+                titles_out_3 = gr.Textbox(
+                    label        = "🎯 Clickbait Titles (Hindi)",
+                    interactive  = False,
+                    lines        = 5,
+                    elem_classes = ["analytics-box"],
+                )
+
+        with gr.Row(elem_classes=["clip-row"]):
+            with gr.Column(scale=1, elem_classes=["clip-video-col"]):
+                gr.HTML(
+                    '<div class="rank-badge" style="background:#7c3aed;color:#fff;">'
+                    '🎯 CLIP #4</div>'
+                )
+                video_out_4 = gr.Video(label="", interactive=False)
+                thumb_out_4 = gr.Image(label="Auto Thumbnail", interactive=False)
+            with gr.Column(scale=2, elem_classes=["clip-analytics-col"]):
+                score_out_4 = gr.Textbox(
+                    label        = "📈 Viral Score Breakdown",
+                    interactive  = False,
+                    lines        = 8,
+                    elem_classes = ["analytics-box"],
+                )
+                tags_out_4 = gr.Textbox(
+                    label        = "🏷️ SEO Keywords",
+                    interactive  = False,
+                    lines        = 2,
+                    elem_classes = ["analytics-box"],
+                )
+                titles_out_4 = gr.Textbox(
+                    label        = "🎯 Clickbait Titles (Hindi)",
+                    interactive  = False,
+                    lines        = 5,
+                    elem_classes = ["analytics-box"],
+                )
+
+        with gr.Row(elem_classes=["clip-row"]):
+            with gr.Column(scale=1, elem_classes=["clip-video-col"]):
+                gr.HTML(
+                    '<div class="rank-badge" style="background:#6d28d9;color:#fff;">'
+                    '🏅 CLIP #5</div>'
+                )
+                video_out_5 = gr.Video(label="", interactive=False)
+                thumb_out_5 = gr.Image(label="Auto Thumbnail", interactive=False)
+            with gr.Column(scale=2, elem_classes=["clip-analytics-col"]):
+                score_out_5 = gr.Textbox(
+                    label        = "📈 Viral Score Breakdown",
+                    interactive  = False,
+                    lines        = 8,
+                    elem_classes = ["analytics-box"],
+                )
+                tags_out_5 = gr.Textbox(
+                    label        = "🏷️ SEO Keywords",
+                    interactive  = False,
+                    lines        = 2,
+                    elem_classes = ["analytics-box"],
+                )
+                titles_out_5 = gr.Textbox(
+                    label        = "🎯 Clickbait Titles (Hindi)",
+                    interactive  = False,
+                    lines        = 5,
+                    elem_classes = ["analytics-box"],
+                )
+
+        gr.Markdown("### 🎨 Dominant Thumbnail Colour  (from Clip #1 frame)",
+                    elem_classes=["section-header"])
+        color_out = gr.HTML()
+
+        # ── Wire-up (27 outputs) ─────────────────────────────────────────────
+        def _wrapper(
+            mode, url, keyword, dur, model, lang, vibe, sub_style, groq_key,
+            face, subs, emoji, sfx, bar, jumpcut, ai_dir,
+        ):
+            for result in run_pipeline(
+                mode, url, keyword, dur, model, lang, vibe, sub_style, groq_key,
+                face, subs, emoji, sfx, bar, jumpcut, ai_dir,
+            ):
+                yield result
+
+        run_btn.click(
+            fn      = _wrapper,
+            inputs  = [
+                mode_radio, url_input, keyword_input,
+                clip_dur_slider, model_radio, lang_dropdown,
+                vibe_dropdown, subtitle_style, groq_key_box,
+                face_crop_cb, subtitles_cb, emoji_cb, sfx_cb, progress_bar_cb,
+                jumpcut_cb, ai_director_cb,
+            ],
+            outputs = [
+                status_box,
+                video_out_1,  video_out_2,  video_out_3,  video_out_4,  video_out_5,
+                thumb_out_1,  thumb_out_2,  thumb_out_3,  thumb_out_4,  thumb_out_5,
+                score_out_1,  score_out_2,  score_out_3,  score_out_4,  score_out_5,
+                tags_out_1,   tags_out_2,   tags_out_3,   tags_out_4,   tags_out_5,
+                titles_out_1, titles_out_2, titles_out_3, titles_out_4, titles_out_5,
+                color_out,
+            ],
+        )
+
+    with gr.Tab("📖 Setup & User Guide"):
+        gr.Markdown(
+            """## Welcome to VizardOS AI 🚀
+VizardOS AI is your completely free, open-source alternative to premium tools like Opus Clip and Vizard.ai. Here is how to get the best out of it:
+
+### ⚙️ 1. Transcription Engines (The Brains)
+We offer three ways to process your videos depending on your PC's power:
+* **Groq Cloud (Recommended):** Blazing fast! Requires a free API key from `console.groq.com`. Put the key in the settings box, and it will auto-save. Uses 0% of your PC's GPU.
+* **HF Space Cloud (100% Free):** No API key needed. It uses public Hugging Face servers to process your video. Great for low-end PCs, though it might take a minute if servers are busy.
+* **Local Whisper (Offline):** Runs entirely on your own PC. Select `small` or `medium`. Requires a good Nvidia GPU (6GB+ VRAM).
+
+### 🎨 2. Content Vibes & Subtitles
+* **Vibe Selector:** Tell the AI Director what kind of clips to look for (Comedy, Sigma, Podcast, or General Viral). The AI will scan the context of the video and find exactly those moments.
+* **MrBeast Dynamic Subtitles:** Creates word-by-word popping subtitles with emojis using Devanagari-safe fonts (`Nirmala UI`/`Mangal`) so Hindi spelling is always 100% perfect.
+
+### 💡 Pro-Tips for Creators
+* **Auto-Thumbnails:** Along with your 5 viral clips, VizardOS automatically generates 5 ready-to-upload YouTube Short thumbnails based on the best frame and AI-generated clickbait titles.
+* **Language:** Works perfectly for both English and Hindi videos!""",
+            elem_classes=["guide-tab"],
+        )
+
+    gr.Markdown(
+        "---\n"
+        "**✂️ VizardOS AI — Open-Source Shorts Generator**\n\n"
+        "**Stack:** yt-dlp · Groq whisper-large-v3 · HF Whisper Space · "
+        "faster-whisper (local) · Groq/Llama 3.3 AI Director · "
+        "YOLOv8n + ByteTrack · Auto jump-cuts · FFmpeg · Pillow\n\n"
+        "**Duplicate guard:** `processed_history.json` — every clipped video is recorded.  "
+        "**Quality:** fade-in/out · unsharp HDR · CRF 18 final pass."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def _silence_winerror_10054(loop, context):
+    """Suppress the harmless [WinError 10054] ConnectionResetError spam that
+    Gradio's asyncio event loop emits whenever a browser tab closes mid-stream
+    on Windows.  All other errors are forwarded to the default handler."""
+    exc = context.get("exception")
+    if isinstance(exc, ConnectionResetError) and getattr(exc, "winerror", None) == 10054:
+        return   # silently swallow
+    loop.default_exception_handler(context)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.get_event_loop().set_exception_handler(_silence_winerror_10054)
+    except RuntimeError:
+        pass   # no running loop yet — Gradio creates its own; handler set below
+
+    demo.queue(max_size=3).launch(
+        server_name = "0.0.0.0",
+        server_port = 7860,
+        share       = False,
+        inbrowser   = True,
+        theme       = THEME,
+        css         = CSS,
+    )

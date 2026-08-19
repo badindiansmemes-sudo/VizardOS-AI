@@ -1,0 +1,18 @@
+# Virtual Environments
+venv/
+env/
+myenv/
+
+# Auto-Clipper Folders to ignore
+cache/
+downloads/
+output/
+temp/
+sfx/
+
+# Heavy files, logs, and sensitive data
+*.mp4
+*.pt
+processed_history.json
+__pycache__/
+.env

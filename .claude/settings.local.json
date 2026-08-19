@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(myenv\\\\Scripts\\\\python.exe -c \"import ast, sys; ast.parse\\(open\\('app.py'\\).read\\(\\)\\); ast.parse\\(open\\('video_editor.py'\\).read\\(\\)\\); ast.parse\\(open\\('smart_tracker.py'\\).read\\(\\)\\); print\\('All 3 files parse OK'\\)\")"
+    ]
+  }
+}
