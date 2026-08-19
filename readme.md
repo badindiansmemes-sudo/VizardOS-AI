@@ -8,9 +8,11 @@
   ![Free](https://img.shields.io/badge/Cost-100%25%20Free-brightgreen?style=for-the-badge)
 </div>
 
----
+<br>
 
 Welcome to **VizardOS AI**! This is a 100% free, open-source alternative to expensive AI clipping tools like Opus Clip and Vizard.ai. It automatically finds the most engaging parts of long videos, adds MrBeast-style dynamic subtitles (with perfect Hindi/Devanagari support), and crops them for TikTok/Reels/Shorts using AI Face Tracking.
+
+---
 
 ## 🚀 Key Features
 
@@ -27,10 +29,11 @@ Welcome to **VizardOS AI**! This is a 100% free, open-source alternative to expe
 
 Follow these simple steps to run VizardOS AI on your machine.
 
-**1. Clone the repository:**
+### Step 1: Clone the repository
+
 ```bash
-git clone https://github.com/badindiansmemes-sudo/VizardOS-AI.git
+git clone [https://github.com/badindiansmemes-sudo/VizardOS-AI.git](https://github.com/badindiansmemes-sudo/VizardOS-AI.git)
 cd VizardOS-AI
-2. Install Dependencies:Bashpip install -r requirements.txt
-3. Run the App:Bashpython app.py
-Once running, open http://localhost:7860 in your web browser.📖 Feature Guide & How to UseVizardOS AI offers three powerful transcription engines. Here is how to use them:1. Groq Cloud ⚡ (Fastest - Needs API Key)Best for: Lightning-fast transcription without using your PC's GPU.Setup: Go to the UI, find the "Groq API Key" box, and enter your free key (get it from console.groq.com). The app auto-saves it to a .env file.2. Hugging Face Space ☁️ (100% Free - No Key Needed)Best for: Users with Low-End PCs who don't want to sign up for API keys.Setup: Just select "HF Space Cloud" from the Whisper Model dropdown. It anonymously connects to public Hugging Face GPUs and processes your video for free.3. Local Whisper 🖥️ (Offline Mode)Best for: Users with good GPUs and complete privacy.Setup: Select small (Local) or medium (Local). It runs entirely on your local hardware.💻 System RequirementsModeRAMProcessorGPU / VRAMCloud (Groq/HF)4GB+i3 / Ryzen 3 (Basic)Not Required (0GB)Local (Offline)16GB+i5 / Ryzen 5 (Good)NVIDIA (6GB+ 
+Step 2: Install DependenciesBashpip install -r requirements.txt
+Step 3: Run the AppBashpython app.py
+Note: Once running, open http://localhost:7860 in your web browser.📖 Feature Guide & How to UseVizardOS AI offers three powerful transcription engines. Here is how to use them:Groq Cloud ⚡ (Fastest - Needs API Key): Blazing fast! Requires a free API key from Groq. The app auto-saves it to a .env file.Hugging Face Space ☁️ (100% Free - No Key Needed): Connects to public Hugging Face GPUs and processes your video completely for free. Best for low-end PCs.Local Whisper 🖥️ (Offline Mode): Runs entirely on your local hardware. Select small or medium from the UI.💻 System RequirementsProcessing ModeMinimum RAMProcessor (CPU)GPU / VRAM RequiredCloud (Groq/HF)4GBIntel i3 / Ryzen 3None (0GB)Local (Offline)16GBIntel i5 / Ryzen 5NVIDIA (6GB+ VRAM)
