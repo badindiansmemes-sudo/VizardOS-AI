@@ -138,7 +138,7 @@ Collisions: Normal
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font},62,&H00FFFFFF,&H000000FF,&H00000000,&HAA000000,-1,0,0,0,100,100,0,0,1,4,2,2,{ml},{mr},60,1
+Style: Default,{font},62,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,3,2,2,{ml},{mr},60,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -229,7 +229,7 @@ Collisions: Normal
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Word,{font},96,&H0000D7FF,&H000000FF,&H00000000,&HC8000000,-1,0,0,0,100,100,0,0,1,6,3,2,60,60,250,1
+Style: Word,{font},96,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,3,2,2,60,60,250,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -299,13 +299,7 @@ def build_word_highlight_subtitles(
         if use_emoji:
             text = _inject_emoji(text)
 
-        pop_end = min(_POP_MS, int((beat_end - beat_start) * 1000 * 0.6)) or 1
-        # \fscx/\fscy start small, \t animates to 112% then settle at 100%
-        anim = (
-            f"{{\\fscx70\\fscy70"
-            f"\\t(0,{pop_end},\\fscx112\\fscy112)"
-            f"\\t({pop_end},{pop_end + 60},\\fscx100\\fscy100)}}"
-        )
+        anim = "{\\fscx50\\fscy50\\t(0,80,\\fscx100\\fscy100)}"
 
         line = (
             f"Dialogue: 0,{_ts(beat_start)},{_ts(beat_end)},"

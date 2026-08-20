@@ -77,6 +77,8 @@ from analytics    import (
 )
 from thumbnail_generator import generate_thumbnail
 import ai_director
+import youtube_uploader
+import Youtubewright
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -106,31 +108,38 @@ VIBE_OPTIONS = [
 ]
 
 
-def _persist_groq_key(api_key: str) -> None:
-    """Set GROQ_API_KEY in the process env and upsert it into the root .env file."""
-    api_key = (api_key or "").strip()
-    if not api_key:
-        return
-    os.environ["GROQ_API_KEY"] = api_key
+def _persist_api_keys(keys_dict: dict) -> None:
+    """Set API keys in process env and upsert them into the root .env file."""
+    env_map = {
+        "groq":       "GROQ_API_KEY",
+        "gemini":     "GEMINI_API_KEY",
+        "openrouter": "OPENROUTER_API_KEY",
+        "cohere":     "COHERE_API_KEY",
+    }
 
     lines: list[str] = []
     if os.path.isfile(_ENV_PATH):
         with open(_ENV_PATH, "r", encoding="utf-8") as f:
             lines = f.read().splitlines()
 
-    key_line = f"GROQ_API_KEY={api_key}"
-    updated = False
-    for i, line in enumerate(lines):
-        if line.strip().startswith("GROQ_API_KEY="):
-            lines[i] = key_line
-            updated = True
-            break
-    if not updated:
-        lines.append(key_line)
+    for key_name, env_var in env_map.items():
+        val = (keys_dict.get(key_name) or "").strip()
+        if not val:
+            continue
+        os.environ[env_var] = val
+        key_line = f"{env_var}={val}"
+        updated = False
+        for i, line in enumerate(lines):
+            if line.strip().startswith(f"{env_var}="):
+                lines[i] = key_line
+                updated = True
+                break
+        if not updated:
+            lines.append(key_line)
 
     with open(_ENV_PATH, "w", encoding="utf-8") as f:
         f.write("\n".join(lines).rstrip() + "\n")
-    print("[App] ✅ GROQ_API_KEY saved to .env")
+    print("[App] ✅ API keys saved to .env")
 
 # ---------------------------------------------------------------------------
 # _emit helper
@@ -196,6 +205,10 @@ def run_pipeline(
     vibe:                str,
     subtitle_style:      str,
     groq_api_key:        str,
+    gemini_api_key:      str,
+    openrouter_api_key:  str,
+    cohere_api_key:      str,
+    enable_auto_fallback: bool,
     enable_face_crop:    bool,
     enable_subtitles:    bool,
     enable_emoji:        bool,
@@ -214,9 +227,14 @@ def run_pipeline(
     mode == "📌 Manual Link" → uses `url` directly.
     mode == "🔍 Auto-Search" → builds "ytsearch1:<keyword>" inside downloader.py.
     """
-    # ── Persist / hot-swap Groq API key from the UI ───────────────────────────
-    if groq_api_key and groq_api_key.strip():
-        _persist_groq_key(groq_api_key)
+    # ── Persist / hot-swap API keys from the UI ─────────────────────────────
+    keys_dict = {
+        "groq":       groq_api_key,
+        "gemini":     gemini_api_key,
+        "openrouter": openrouter_api_key,
+        "cohere":     cohere_api_key,
+    }
+    _persist_api_keys(keys_dict)
 
     # ── Resolve the input source depending on mode ───────────────────────────
     is_search = (mode == "🔍 Auto-Search")
@@ -353,13 +371,15 @@ def run_pipeline(
         ai_clips = None
         if enable_ai_director:
             yield _emit(
-                f"🤖 Asking AI Director (Groq/Llama) for \"{vibe}\" moments …"
+                f"🤖 Asking AI Director (Multi-API Fallback) for \"{vibe}\" moments …"
             )
             ai_clips = ai_director.ai_select_and_refine_clips(
                 transcript,
                 clip_duration=clip_duration,
                 top_n=NUM_CLIPS,
                 vibe=vibe,
+                keys_dict=keys_dict,
+                auto_fallback=enable_auto_fallback,
             )
 
         if ai_clips:
@@ -389,8 +409,7 @@ def run_pipeline(
         # ── 4. Per-clip analytics ───────────────────────────────────────────
         progress(0.42, desc="Running per-clip analytics …")
         yield _emit(
-            f"⏳ Computing viral score, tags & titles for each clip "
-            f"(strictly from that clip's own transcript window) …"
+            "📊 Evaluating clip hook scores, emotional valence, and titles …"
         )
 
         per_clip: list[dict] = []
@@ -414,7 +433,11 @@ def run_pipeline(
             elif enable_ai_director and not ai_clips:
                 # AI Director failed at the selection stage — still try a
                 # lighter per-clip AI title pass on the math-chosen window.
-                ai_titles = ai_director.ai_titles_tags_for_clip(ca["clip_text"])
+                ai_titles = ai_director.ai_titles_tags_for_clip(
+                    ca["clip_text"],
+                    keys_dict=keys_dict,
+                    auto_fallback=enable_auto_fallback,
+                )
                 if ai_titles:
                     ca["titles"] = ai_titles["titles"]
                     if ai_titles.get("tags"):
@@ -801,8 +824,32 @@ with gr.Blocks(title="VizardOS AI") as demo:
                     type        = "password",
                     value       = os.environ.get("GROQ_API_KEY", ""),
                     placeholder = "gsk_…",
-                    info        = "Required for Groq Cloud transcription & AI Director. Saved to .env on run.",
+                    info        = "Required for Groq Cloud transcription & primary AI Director. Saved to .env on run.",
                 )
+
+                with gr.Accordion("⚙️ Advanced API Settings (Multi-Provider Fallback)", open=False):
+                    gemini_key_box = gr.Textbox(
+                        label       = "Google Gemini API Key",
+                        type        = "password",
+                        value       = os.environ.get("GEMINI_API_KEY", ""),
+                        placeholder = "AIzaSy…",
+                    )
+                    openrouter_key_box = gr.Textbox(
+                        label       = "OpenRouter API Key",
+                        type        = "password",
+                        value       = os.environ.get("OPENROUTER_API_KEY", ""),
+                        placeholder = "sk-or-v1-…",
+                    )
+                    cohere_key_box = gr.Textbox(
+                        label       = "Cohere API Key",
+                        type        = "password",
+                        value       = os.environ.get("COHERE_API_KEY", ""),
+                        placeholder = "...",
+                    )
+                    auto_fallback_cb = gr.Checkbox(
+                        label       = "🔄 Enable Auto-Fallback (If one API fails, automatically try the next available one)",
+                        value       = True,
+                    )
 
                 model_radio = gr.Radio(
                     choices = [
@@ -1019,11 +1066,13 @@ with gr.Blocks(title="VizardOS AI") as demo:
 
         # ── Wire-up (27 outputs) ─────────────────────────────────────────────
         def _wrapper(
-            mode, url, keyword, dur, model, lang, vibe, sub_style, groq_key,
+            mode, url, keyword, dur, model, lang, vibe, sub_style,
+            groq_key, gemini_key, openrouter_key, cohere_key, auto_fallback,
             face, subs, emoji, sfx, bar, jumpcut, ai_dir,
         ):
             for result in run_pipeline(
-                mode, url, keyword, dur, model, lang, vibe, sub_style, groq_key,
+                mode, url, keyword, dur, model, lang, vibe, sub_style,
+                groq_key, gemini_key, openrouter_key, cohere_key, auto_fallback,
                 face, subs, emoji, sfx, bar, jumpcut, ai_dir,
             ):
                 yield result
@@ -1033,7 +1082,8 @@ with gr.Blocks(title="VizardOS AI") as demo:
             inputs  = [
                 mode_radio, url_input, keyword_input,
                 clip_dur_slider, model_radio, lang_dropdown,
-                vibe_dropdown, subtitle_style, groq_key_box,
+                vibe_dropdown, subtitle_style,
+                groq_key_box, gemini_key_box, openrouter_key_box, cohere_key_box, auto_fallback_cb,
                 face_crop_cb, subtitles_cb, emoji_cb, sfx_cb, progress_bar_cb,
                 jumpcut_cb, ai_director_cb,
             ],
@@ -1046,6 +1096,138 @@ with gr.Blocks(title="VizardOS AI") as demo:
                 titles_out_1, titles_out_2, titles_out_3, titles_out_4, titles_out_5,
                 color_out,
             ],
+        )
+
+    with gr.Tab("🚀 Auto-Publish & Schedule"):
+        gr.Markdown(
+            """## 🚀 YouTube Shorts Auto-Publish & Scheduling (Browser Automation)
+
+### 🤖 100x Browser Automation Engine (No API Quota Limits!)
+Bypass official YouTube Data API quota limits by driving a persistent Playwright browser session directly.
+
+**User Guide:**
+* **Step 1:** Click **'🔑 Step 1: Login to YouTube'** below (A browser will open. Log in and wait for the dashboard to load, then close it).
+* **Step 2:** Generate your video in the Studio tab.
+* **Step 3:** Come back here, set a time (optional), and hit **'📤 Step 2: Auto-Upload Last Generated Video'**!
+"""
+        )
+
+        with gr.Row():
+            with gr.Column(scale=1, elem_classes=["settings-panel"]):
+                gr.Markdown("### 🔑 Step 1: Account Login")
+                login_btn = gr.Button("🔑 Step 1: Login to YouTube", variant="secondary", size="lg")
+                
+                has_session = os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "youtube_session"))
+                session_init = (
+                    "✅ YouTube Browser Session Active! (youtube_session saved)"
+                    if has_session
+                    else "⚠️ Not Logged In — Click button above to launch browser & log in."
+                )
+                login_status = gr.Textbox(
+                    label="Browser Session Status",
+                    value=session_init,
+                    interactive=False,
+                    lines=3,
+                )
+
+            with gr.Column(scale=2):
+                gr.Markdown("### 📤 Step 2: Video & Scheduling")
+
+                def _get_output_mp4s():
+                    if not os.path.exists(OUTPUT_DIR):
+                        return []
+                    files = [os.path.join(OUTPUT_DIR, f) for f in os.listdir(OUTPUT_DIR) if f.endswith(".mp4")]
+                    files.sort(key=lambda x: os.path.getmtime(x), reverse=True)
+                    return files
+
+                clips = _get_output_mp4s()
+                default_clip = clips[0] if clips else None
+
+                pub_clip_select = gr.Dropdown(
+                    choices=clips,
+                    value=default_clip,
+                    label="Select Generated Video to Auto-Upload",
+                    info="Defaults to the most recently rendered video in output folder.",
+                )
+                refresh_auto_clips_btn = gr.Button("🔄 Refresh Output Folder Clips", size="sm")
+
+                pub_title = gr.Textbox(
+                    label="Short Title",
+                    placeholder="Leave blank to use filename/AI title (e.g. Dekho Kya Hua 🔥 #shorts)",
+                    lines=2,
+                )
+                pub_desc = gr.Textbox(
+                    label="Description (Optional)",
+                    placeholder="Enter Short description...",
+                    lines=3,
+                )
+
+                with gr.Row():
+                    sched_date = gr.Textbox(
+                        label="Schedule Date (YYYY-MM-DD)",
+                        placeholder="Leave blank for instant publish",
+                    )
+                    sched_time = gr.Textbox(
+                        label="Schedule Time (HH:MM)",
+                        placeholder="e.g. 15:00",
+                    )
+
+                auto_upload_btn = gr.Button(
+                    "📤 Step 2: Auto-Upload Last Generated Video",
+                    variant="primary",
+                    size="lg",
+                )
+                upload_log = gr.Textbox(
+                    label="Automation Log & Result",
+                    interactive=False,
+                    lines=5,
+                )
+
+        gr.Markdown(
+            """> ⚠️ **Getting an error or bot detection issue?** Don't worry! WhatsApp or Call our Developer Support at **8445945522** for instant help.""",
+            elem_classes=["section-header"],
+        )
+
+        # ── Tab Event Handlers ────────────────────────────────────────────────
+        def _on_login_click():
+            return Youtubewright.login_youtube()
+
+        login_btn.click(fn=_on_login_click, inputs=[], outputs=[login_status])
+
+        def _on_refresh_auto_clips():
+            clips = _get_output_mp4s()
+            def_val = clips[0] if clips else None
+            return gr.update(choices=clips, value=def_val)
+
+        refresh_auto_clips_btn.click(fn=_on_refresh_auto_clips, inputs=[], outputs=[pub_clip_select])
+
+        def _on_auto_upload_click(clip_choice, title_text, desc_text, date_text, time_text):
+            target_video = clip_choice
+            if not target_video:
+                clips = _get_output_mp4s()
+                if clips:
+                    target_video = clips[0]
+
+            if not target_video or not os.path.exists(target_video):
+                return "❌ Error: No generated video found in output folder! Please generate a video in Studio tab first."
+
+            title = (title_text or "").strip()
+            if not title:
+                title = os.path.splitext(os.path.basename(target_video))[0].replace("_", " ")
+
+            res = Youtubewright.upload_short(
+                video_path=target_video,
+                title=title,
+                description=desc_text,
+                schedule_date=date_text,
+                schedule_time=time_text,
+            )
+            return res.get("message", str(res))
+
+        auto_upload_btn.click(
+            fn=_on_auto_upload_click,
+            inputs=[pub_clip_select, pub_title, pub_desc, sched_date, sched_time],
+            outputs=[upload_log],
         )
 
     with gr.Tab("📖 Setup & User Guide"):

@@ -369,7 +369,7 @@ def _groq_api_transcribe(mp3_path: str, api_key: str, subtitle_lang: str) -> dic
     """
     from groq import Groq
 
-    client = Groq(api_key=api_key)
+    client = Groq(api_key=api_key, timeout=120.0)
     is_translate = subtitle_lang == "English (Translate)"
 
     with open(mp3_path, "rb") as audio_file:
@@ -384,6 +384,7 @@ def _groq_api_transcribe(mp3_path: str, api_key: str, subtitle_lang: str) -> dic
                 model="whisper-large-v3",
                 response_format="verbose_json",
                 temperature=0.0,
+                timeout=120.0,
             )
             language_hint = "en"
         else:
@@ -394,6 +395,7 @@ def _groq_api_transcribe(mp3_path: str, api_key: str, subtitle_lang: str) -> dic
                 response_format="verbose_json",
                 timestamp_granularities=["word", "segment"],
                 temperature=0.0,
+                timeout=120.0,
             )
             language_hint = "hi"
 

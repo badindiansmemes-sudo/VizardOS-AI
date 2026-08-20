@@ -36,3 +36,9 @@ python-dotenv>=1.0.0
 # Requires GROQ_API_KEY set as an environment variable. Falls back to the
 # math-only pipeline automatically if this key/package is missing.
 groq>=0.11.0
+google-generativeai>=0.5.0
+openai>=1.20.0
+cohere>=5.0.0
+
+# Browser Automation (YouTube Shorts Auto-Publish)
+playwright>=1.40.0

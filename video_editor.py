@@ -68,6 +68,83 @@ def _ffmpeg(*args, desc: str = "ffmpeg"):
         )
 
 
+FORCE_NVENC = os.environ.get("FORCE_NVENC", "True").lower() in ("true", "1", "yes")
+_NVENC_CACHE: Optional[bool] = None
+
+def is_nvenc_available() -> bool:
+    """
+    Check if NVIDIA h264_nvenc hardware encoder is supported on this machine.
+    If FORCE_NVENC is True, directly returns True without OS subprocess check.
+    """
+    global _NVENC_CACHE
+    if _NVENC_CACHE is not None:
+        return _NVENC_CACHE
+
+    if FORCE_NVENC:
+        print("[VideoEditor] 🚀 FORCE_NVENC is True — NVIDIA NVENC GPU Acceleration Forced!")
+        _NVENC_CACHE = True
+        return True
+
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-encoders"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if "h264_nvenc" not in proc.stdout:
+            _NVENC_CACHE = False
+            return False
+
+        # Run a 1-frame nullsrc test to confirm GPU driver & NVENC initialization
+        test_proc = subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-f", "lavfi", "-i", "nullsrc=s=64x64:d=0.1",
+                "-c:v", "h264_nvenc",
+                "-f", "null", "-",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        _NVENC_CACHE = (test_proc.returncode == 0)
+    except Exception as exc:
+        print(f"[VideoEditor] NVENC detection check failed ({exc}) — falling back to libx264.")
+        _NVENC_CACHE = False
+
+    if _NVENC_CACHE:
+        print("[VideoEditor] 🚀 NVIDIA NVENC GPU hardware acceleration detected & enabled!")
+    else:
+        print("[VideoEditor] ⚙️  Using CPU video encoder (libx264).")
+
+    return _NVENC_CACHE
+
+
+def get_video_codec_args() -> list[str]:
+    """
+    Dynamically select GPU (h264_nvenc) or CPU (libx264) codec parameters.
+    """
+    if is_nvenc_available():
+        return [
+            "-c:v", "h264_nvenc",
+            "-preset", "p6",
+            "-b:v", "12M",
+            "-maxrate", "16M",
+            "-bufsize", "16M",
+            "-pix_fmt", "yuv420p",
+        ]
+    else:
+        return [
+            "-c:v", "libx264",
+            "-preset", "fast",
+            "-crf", "18",
+            "-maxrate", "12M",
+            "-bufsize", "16M",
+            "-pix_fmt", "yuv420p",
+        ]
+
+
 def _normalise(word: str) -> str:
     return re.sub(r"[^a-z]", "", word.lower())
 
@@ -120,33 +197,47 @@ def cut_clip(
 
 def crop_to_vertical(source: str, clip_start: float, clip_end: float, out: str) -> str:
     """
-    Dynamic 9:16 crop using YOLOv8n + ByteTrack (replaces Haar Cascade).
-
-    `source` is the already-cut clip from Step 1 — it starts at t=0, so we
-    track from 0 → (clip_end - clip_start).  clip_start / clip_end are kept
-    as parameters only to compute the clip duration.
-
-    Sub-pipeline:
-      1. smart_tracker.track_and_smooth() → smoothed per-frame centre-X list.
-      2. cv2.VideoCapture reads frames; cv2.VideoWriter writes 1080×1920 crops.
-      3. FFmpeg muxes the audio from `source` back onto the frame-only video
-         and re-encodes to H.264 (libx264 fast, CRF 22).
-      4. smart_tracker.release_model() frees YOLO from GPU/RAM.
+    Crisp Vizard-style layout engine:
+      1. Anchor/Face Focus: When YOLO detects an anchor (quality >= 15%), compute a 9:16 crop
+         window centered on the person, scaled via cv2.INTER_LANCZOS4 + unsharp filter.
+      2. Smart Split Blur Layout: If full crop would cut off the scene drastically (quality < 15%),
+         use modern split layout:
+         - Background: Scaled to 1080x1920, heavy gaussian blur (boxblur=20:20), dimmed.
+         - Foreground: Main video centered, sharp, scaled to width 1080 with unsharp filter.
     """
     from smart_tracker import track_and_smooth, release_model, _compute_crop_box
 
     clip_duration = clip_end - clip_start
+    smoothed_cx, vid_w, vid_h, quality = track_and_smooth(source, 0.0, clip_duration)
 
-    # ── 1. Track every frame in the cut clip (starts at t=0) ─────────────────
-    smoothed_cx, vid_w, vid_h = track_and_smooth(source, 0.0, clip_duration)
+    # ── Smart Letterbox / Split Blur Layout for Graphic-Heavy News or low tracking quality ──
+    if quality < 15:
+        print(f"[Editor] Low active detection rate ({quality}%) — applying Smart Split Blur Layout …")
+        release_model()
+        _ffmpeg(
+            "-i", source,
+            "-filter_complex",
+            (
+                "[0:v]scale=1080:1920:flags=lanczos:force_original_aspect_ratio=increase,"
+                "crop=1080:1920,boxblur=20:20,eq=brightness=-0.15[bg];"
+                "[0:v]scale=1080:-1:flags=lanczos[fg];"
+                "[bg][fg]overlay=0:(H-h)/2,unsharp=5:5:0.8:5:5:0.0[v]"
+            ),
+            "-map", "[v]",
+            "-map", "0:a:0?",
+            *get_video_codec_args(),
+            "-c:a", "aac", "-b:a", "192k",
+            "-threads", "2",
+            out,
+            desc="smart_split_layout",
+        )
+        return out
 
-    # ── 2. Write per-frame cropped frames via OpenCV VideoWriter ─────────────
+    # ── Anchor/Face Focus (YOLO 9:16 crop) ───────────────────────────────────
     cap    = cv2.VideoCapture(source)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)   # hold only 1 decoded frame in RAM
     fps    = cap.get(cv2.CAP_PROP_FPS) or 30.0
 
-    # Intermediate file: video-only, mp4v container.
-    # FFmpeg re-encodes it to H.264 + AAC in the next sub-step.
     tmp_noaudio = out.replace(".mp4", "_noaudio.mp4")
     fourcc      = cv2.VideoWriter_fourcc(*"mp4v")
     writer      = cv2.VideoWriter(tmp_noaudio, fourcc, fps, (1080, 1920))
@@ -166,51 +257,36 @@ def crop_to_vertical(source: str, clip_start: float, clip_end: float, out: str) 
             writer.write(resized)
             frame_idx += 1
 
-            # Explicitly free the large numpy arrays for this frame.
-            # Python's GC doesn't know the true byte size of cv2.Mat objects
-            # and delays collection, leading to GB-scale RAM growth over a
-            # 1350-frame (45 s × 30 fps) 1080p crop loop.
             del resized, cropped, frame
 
     finally:
-        # MUST release before FFmpeg starts — otherwise Windows keeps the file
-        # locked and FFmpeg cannot open tmp_noaudio, causing the mux to fail
-        # and leaving dangling memory buffers open.
         cap.release()
         writer.release()
 
-    # Force Python to reclaim all frame-related allocations accumulated
-    # during the loop before handing off to the FFmpeg subprocess.
     gc.collect()
 
-    # ── 3. Mux audio from `source` (the cut clip) into the frame-only video ──
+    # Mux audio and apply unsharp boost with libx264 CRF 18
     _ffmpeg(
-        "-i", tmp_noaudio,        # video frames (mp4v / MPEG-4 Part 2)
-        "-i", source,             # original cut clip — provides the audio track
-        "-map", "0:v:0",          # video from frame-only temp
-        "-map", "1:a:0?",         # audio from source (? = optional if absent)
-        # ultrafast preset saves CPU/RAM on low-end PCs; CRF 18 keeps
-        # intermediate passes sharp so repeated re-encodes don't blur.
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
-        "-c:a", "aac", "-b:a", "128k",
-        "-shortest",              # trim to the shorter of the two streams
+        "-i", tmp_noaudio,
+        "-i", source,
+        "-map", "0:v:0",
+        "-map", "1:a:0?",
+        "-vf", "unsharp=5:5:0.8:5:5:0.0",
+        *get_video_codec_args(),
+        "-c:a", "aac", "-b:a", "192k",
+        "-shortest",
         "-max_muxing_queue_size", "4096",
-        # 2 threads: less parallel frame buffering than the default (auto),
-        # directly reduces peak RAM during H.264 encode.
         "-threads", "2",
         out,
-        desc="yolo_crop_mux",
+        desc="anchor_focus_crop_mux",
     )
 
-    # Remove the intermediate frame-only temp file
     try:
         os.remove(tmp_noaudio)
     except OSError:
         pass
 
-    # ── 4. Release YOLO from memory before CPU-heavy subtitle/SFX steps ──────
     release_model()
-
     return out
 
 
@@ -238,7 +314,7 @@ def burn_subtitles(
     _ffmpeg(
         "-i", source,
         "-vf", f"ass='{ass_escaped}'",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+        *get_video_codec_args(),
         "-c:a", "copy",
         "-max_muxing_queue_size", "4096",
         "-threads", "2",
@@ -268,7 +344,7 @@ def mix_sfx(source: str, sfx_path: str, out: str, sfx_volume: float = 0.35) -> s
         "-map", "0:v",
         "-map", "[aout]",
         "-c:v", "copy",
-        "-c:a", "aac", "-b:a", "128k",
+        "-c:a", "aac", "-b:a", "192k",
         out,
         desc="sfx",
     )
@@ -293,58 +369,35 @@ def apply_final_polish(
     1. Fade-in  (0.2 s)  — makes every jump-cut entry feel intentional and smooth.
     2. Fade-out (0.2 s)  — makes every jump-cut exit feel intentional and smooth.
     3. Quality boost:
-         unsharp=5:5:0.8:3:3:0.0   — luma sharpening (5×5 kernel, amount 0.8);
-                                       chroma disabled to avoid colour fringing.
+         unsharp=5:5:0.8:5:5:0.0   — luma sharpening (5×5 kernel, amount 0.8)
          eq=saturation=1.3:contrast=1.05 — mild HDR-style colour pop.
     4. [Optional] TikTok progress bar via drawbox (only if enable_progress_bar).
 
-    Combining everything into one pass avoids chained quality degradation and
-    uses CRF 18 (higher fidelity than the CRF 22 used in interim steps).
-
-    Args:
-        source:              Input video path (output of the previous step).
-        clip_duration:       Clip length in seconds (needed for fade-out timing).
-        out:                 Output path for the polished clip.
-        enable_progress_bar: Whether to draw the TikTok-style progress bar.
-        bar_height:          Progress bar height in pixels (default 6).
-        bar_color:           Progress bar colour as a hex string (default white).
-
-    Returns:
-        Absolute path to `out`.
+    Uses NVENC if available, falling back to libx264.
     """
     d = clip_duration
-
-    # Fade start time for fade-out: small safety margin so filter never
-    # asks FFmpeg to start fading past the last frame.
     fade_out_start = max(0.0, d - 0.22)
 
     vf_filters = [
-        # ── Lanczos upscale — eliminates pixelation from the 9:16 crop ────────
-        # force_original_aspect_ratio=increase pads rather than squeezes so
-        # no content is ever cropped a second time at this stage.
         "scale=1080:1920:flags=lanczos:force_original_aspect_ratio=increase",
-        # ── Smooth jump-cut transitions ───────────────────────────────────────
         "fade=t=in:st=0:d=0.2",
         f"fade=t=out:st={fade_out_start:.3f}:d=0.2",
-        # ── 4K HDR-style quality boost ────────────────────────────────────────
-        "unsharp=5:5:0.8:3:3:0.0",         # luma sharpening, no chroma fringe
-        "eq=saturation=1.5:contrast=1.2",   # punchy TikTok/Reels colour pop
+        "unsharp=5:5:0.8:5:5:0.0",
+        "eq=saturation=1.3:contrast=1.05",
+        "drawtext=text='VizardOS AI':x=w-tw-40:y=40:fontsize=42:fontcolor=white@0.4:shadowcolor=black@0.5:shadowx=2:shadowy=2",
     ]
 
     if enable_progress_bar:
-        # TikTok-style bar: grows left-to-right as time progresses
         vf_filters.append(
             f"drawbox=x=0:y=ih-{bar_height}:w='t/{d}*iw':h={bar_height}"
             f":color={bar_color}@0.9:t=fill"
         )
 
-    gc.collect()   # reclaim any residual frame memory before the encode
+    gc.collect()
     _ffmpeg(
         "-i", source,
         "-vf", ",".join(vf_filters),
-        # Final pass uses fast preset + CRF 15 for maximum crispness; intermediate
-        # steps stay ultrafast/CRF 18 to keep CPU load low on low-end PCs.
-        "-c:v", "libx264", "-preset", "fast", "-crf", "15",
+        *get_video_codec_args(),
         "-c:a", "copy",
         "-max_muxing_queue_size", "4096",
         "-threads", "2",

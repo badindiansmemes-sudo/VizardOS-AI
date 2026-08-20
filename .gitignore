@@ -16,3 +16,10 @@ sfx/
 processed_history.json
 __pycache__/
 .env
+.env
+client_secrets.json
+token.pickle
+youtube_session/
+cache/
+output/
+__pycache__/

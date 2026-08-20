@@ -214,7 +214,7 @@ def download_video(url_or_query: str, progress_callback=None) -> tuple[str, str]
 
     def _base_opts(player_client: str) -> dict:
         return {
-            "format":              "bestvideo[height<=1080][ext=mp4][vcodec^=avc1]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "format":              "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4]/best",
             "outtmpl":             output_template,
             "merge_output_format": "mp4",
             "quiet":               True,

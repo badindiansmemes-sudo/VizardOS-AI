@@ -21,29 +21,14 @@ from PIL import Image, ImageDraw, ImageFont, ImageFilter
 THUMB_W, THUMB_H = 1080, 1920   # matches the 9:16 vertical output
 _CANDIDATE_SAMPLES = 6          # frames scanned per clip to pick the best one
 
-# Devanagari-capable fonts — Nirmala/Mangal MUST come first so Hindi never
-# renders as square boxes (Arial/DejaVu cannot draw Devanagari glyphs).
-_FONT_CANDIDATES = [
-    r"C:\Windows\Fonts\NirmalaB.ttf",   # Nirmala UI Bold — best pop on thumbnails
-    r"C:\Windows\Fonts\Nirmala.ttf",
-    r"C:\Windows\Fonts\nirmala.ttf",
-    r"C:\Windows\Fonts\Mangal.ttf",
-    r"C:\Windows\Fonts\mangal.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
-]
-
-
-def _load_font(size: int) -> ImageFont.FreeTypeFont:
-    for path in _FONT_CANDIDATES:
-        if os.path.isfile(path):
-            try:
-                return ImageFont.truetype(path, size=size)
-            except Exception:
-                continue
-    # Last resort — bitmap default (Latin only; Hindi will show boxes)
-    print("[ThumbnailGenerator] ⚠️  No Devanagari font found — install Nirmala UI or Noto Sans Devanagari.")
-    return ImageFont.load_default()
+def _load_font(size: int = 80):
+    try:
+        return ImageFont.truetype("C:\\Windows\\Fonts\\nirmalab.ttf", size=size) # Nirmala Bold
+    except Exception:
+        try:
+            return ImageFont.truetype("C:\\Windows\\Fonts\\nirmala.ttf", size=size)
+        except Exception:
+            return ImageFont.load_default()
 
 
 def _sharpness(frame: np.ndarray) -> float:
@@ -113,72 +98,70 @@ def generate_thumbnail(
     accent_hex: str = "#FFD60A",
 ) -> Optional[str]:
     """
-    Build a 1080x1920 thumbnail: sharpest frame from the clip + the AI
-    (or template) title burned on with a dark gradient for legibility.
-
-    Returns the absolute path to the written .jpg, or None if a usable
-    frame couldn't be extracted (caller should just skip showing a
-    thumbnail — never raises).
+    Build a 1080x1920 (9:16 vertical) high-CTR thumbnail: sharpest frame from clip,
+    semi-transparent black vignette overlay, vertically & horizontally centered title,
+    bold Nirmala font, black drop-shadow + thick stroke.
     """
     try:
         frame = _pick_best_frame(video_path, clip_start, clip_end)
         if frame is None:
             return None
 
+        # 1. Strictly resize/crop to 1080x1920 (9:16 vertical ratio)
         frame = _fit_and_crop(frame, THUMB_W, THUMB_H)
-        img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)).convert("RGB")
+        img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)).convert("RGBA")
 
-        # ── Dark gradient over the bottom ~40% so white text stays legible ──
-        gradient = Image.new("L", (1, THUMB_H), color=0)
-        for y in range(THUMB_H):
-            frac = max(0.0, (y - THUMB_H * 0.55) / (THUMB_H * 0.45))
-            gradient.putpixel((0, y), int(180 * min(1.0, frac)))
-        gradient = gradient.resize((THUMB_W, THUMB_H))
-        black_layer = Image.new("RGB", (THUMB_W, THUMB_H), (0, 0, 0))
-        img = Image.composite(black_layer, img, gradient)
+        # 2. Semi-transparent black overlay (opacity 120/255) for high-contrast vignette
+        overlay = Image.new("RGBA", (THUMB_W, THUMB_H), (0, 0, 0, 120))
+        img = Image.alpha_composite(img, overlay).convert("RGB")
 
         draw = ImageDraw.Draw(img)
 
-        # ── Title text, wrapped, bottom-anchored, bold accent-coloured ──────
+        # 3. Smart text wrapping so long 10-word Hindi titles don't go off-screen
         clean_title = (title_text or "").strip().strip('"').strip("'")
         if not clean_title:
             clean_title = "🔥 Dekho Kya Hua"
-        lines = _wrap_title(clean_title, max_chars=22)[:4]
+        lines = _wrap_title(clean_title, max_chars=18)[:4]
 
-        font_size = 88 if len(lines) <= 2 else (72 if len(lines) == 3 else 62)
+        # 4. Pro text styling using nirmalab.ttf (Bold) with dynamic font sizing
+        font_size = 80 if len(lines) <= 2 else (68 if len(lines) == 3 else 56)
         font = _load_font(font_size)
-        line_gap = int(font_size * 0.22)
-        stroke_w = max(8, int(font_size * 0.09))
+        line_gap = int(font_size * 0.25)
 
-        # Measure total block height to anchor near the bottom safe-zone
+        # Measure total block height for vertical centering
         line_heights = []
         for line in lines:
-            bbox = draw.textbbox((0, 0), line, font=font, stroke_width=stroke_w)
+            bbox = draw.textbbox((0, 0), line, font=font, stroke_width=6)
             line_heights.append(bbox[3] - bbox[1])
         block_h = sum(line_heights) + line_gap * (len(lines) - 1)
 
-        y = THUMB_H - 220 - block_h
+        # Vertically center the text block
+        y = (THUMB_H - block_h) // 2
+
+        # 5. Render drop shadow (x+5, y+5) in Black, then main text in bright Yellow (#FFD700) with stroke_width=6
         for line, lh in zip(lines, line_heights):
-            bbox = draw.textbbox((0, 0), line, font=font, stroke_width=stroke_w)
+            bbox = draw.textbbox((0, 0), line, font=font, stroke_width=6)
             line_w = bbox[2] - bbox[0]
             x = (THUMB_W - line_w) // 2
+
+            # Black drop shadow (offset +5, +5)
+            draw.text(
+                (x + 5, y + 5), line, font=font,
+                fill="black",
+                stroke_width=6,
+                stroke_fill="black",
+            )
+            # Main text (bright Yellow with thick black stroke)
             draw.text(
                 (x, y), line, font=font,
-                fill="white",
-                stroke_width=stroke_w,
+                fill="#FFD700",
+                stroke_width=6,
                 stroke_fill="black",
             )
             y += lh + line_gap
 
-        # ── Small accent-coloured bar above the title (branding touch) ──────
-        bar_y = max(0, y - block_h - line_gap - 40)
-        draw.rectangle(
-            [(THUMB_W // 2 - 60, bar_y), (THUMB_W // 2 + 60, bar_y + 10)],
-            fill=accent_hex,
-        )
-
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
-        img.save(out_path, "JPEG", quality=92)
+        img.save(out_path, "JPEG", quality=95)
         return os.path.abspath(out_path)
 
     except Exception as exc:

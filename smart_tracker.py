@@ -192,8 +192,11 @@ def track_and_smooth(
     probe_frames_done:      int           = 0      # probe frame counter
     frames_since_lock_seen: int           = 0      # consecutive absent frames
 
+    FRAME_SKIP = 3  # Run YOLO inference every 3rd frame for ~60% speedup
+    last_inference_idx: Optional[int] = None
+
     print(f"[SmartTracker] Tracking {total} frames "
-          f"({clip_start:.1f}s → {clip_end:.1f}s, {fps:.1f} fps) …")
+          f"({clip_start:.1f}s → {clip_end:.1f}s, {fps:.1f} fps) | Frame-skip: 1/{FRAME_SKIP} …")
     print(f"[SmartTracker] Probe window: {LOCK_PROBE_FRAMES} frames, "
           f"re-lock timeout: {LOCK_TIMEOUT_FRAMES} frames")
 
@@ -204,79 +207,92 @@ def track_and_smooth(
                 break
             frames_done += 1
 
-            # ── YOLO inference — person class only ───────────────────────────
-            results    = model(frame, classes=[PERSON_CLASS_ID], verbose=False)[0]
-            detections = sv.Detections.from_ultralytics(results)
-            # Free the ultralytics Results object (holds GPU tensors) immediately
-            # after converting to supervision format — do NOT keep it alive.
-            del results
+            is_inference_frame = (frames_done == 1) or ((frames_done - 1) % FRAME_SKIP == 0)
 
-            # ── ByteTrack update — stable IDs across frames ───────────────────
-            detections = tracker.update_with_detections(detections)
+            if is_inference_frame:
+                # ── YOLO inference — person class only ───────────────────────────
+                results    = model(frame, classes=[PERSON_CLASS_ID], verbose=False)[0]
+                detections = sv.Detections.from_ultralytics(results)
+                del results
 
-            has_det = (
-                len(detections) > 0
-                and detections.tracker_id is not None
-                and len(detections.tracker_id) > 0
-            )
+                # ── ByteTrack update — stable IDs across frames ───────────────────
+                detections = tracker.update_with_detections(detections)
 
-            # Default: hold last known position (prevents snapping to centre on miss)
-            cx = raw_cx[-1] if raw_cx else vid_w // 2
+                has_det = (
+                    len(detections) > 0
+                    and detections.tracker_id is not None
+                    and len(detections.tracker_id) > 0
+                )
 
-            # ── Phase 1: Probe ────────────────────────────────────────────────
-            if locked_id is None:
-                probe_frames_done += 1
+                # Default: hold last known position (prevents snapping to centre on miss)
+                cx = raw_cx[-1] if raw_cx else vid_w // 2
 
-                if has_det:
-                    boxes = detections.xyxy                       # (N, 4) float32
-                    areas = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
-                    best  = int(np.argmax(areas))
+                # ── Phase 1: Probe ────────────────────────────────────────────────
+                if locked_id is None:
+                    probe_frames_done += 1
 
-                    probe_votes.append(int(detections.tracker_id[best]))
-                    x1, _, x2, _ = boxes[best].astype(int)
-                    cx = (x1 + x2) // 2
+                    if has_det:
+                        boxes = detections.xyxy                       # (N, 4) float32
+                        areas = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+                        best  = int(np.argmax(areas))
 
-                if probe_frames_done >= LOCK_PROBE_FRAMES:
-                    if probe_votes:
-                        vote_counts = _Counter(probe_votes)
-                        locked_id   = vote_counts.most_common(1)[0][0]
-                        print(f"[SmartTracker] 🔒 Locked onto tracker_id={locked_id} "
-                              f"| top votes: {dict(vote_counts.most_common(3))}")
-                    else:
-                        print("[SmartTracker] ⚠️  Probe complete but no detections — "
-                              "extending probe …")
-                    probe_frames_done = 0
-                    probe_votes.clear()
-
-            # ── Phase 2: Locked ───────────────────────────────────────────────
-            else:
-                if has_det:
-                    ids  = detections.tracker_id
-                    mask = (ids == locked_id)
-
-                    if np.any(mask):
-                        x1, _, x2, _ = detections.xyxy[mask][0].astype(int)
+                        probe_votes.append(int(detections.tracker_id[best]))
+                        x1, _, x2, _ = boxes[best].astype(int)
                         cx = (x1 + x2) // 2
-                        frames_since_lock_seen = 0
+
+                    if probe_frames_done >= LOCK_PROBE_FRAMES:
+                        if probe_votes:
+                            vote_counts = _Counter(probe_votes)
+                            locked_id   = vote_counts.most_common(1)[0][0]
+                            print(f"[SmartTracker] 🔒 Locked onto tracker_id={locked_id} "
+                                  f"| top votes: {dict(vote_counts.most_common(3))}")
+                        else:
+                            print("[SmartTracker] ⚠️  Probe complete but no detections — "
+                                  "extending probe …")
+                        probe_frames_done = 0
+                        probe_votes.clear()
+
+                # ── Phase 2: Locked ───────────────────────────────────────────────
+                else:
+                    if has_det:
+                        ids  = detections.tracker_id
+                        mask = (ids == locked_id)
+
+                        if np.any(mask):
+                            x1, _, x2, _ = detections.xyxy[mask][0].astype(int)
+                            cx = (x1 + x2) // 2
+                            frames_since_lock_seen = 0
+                        else:
+                            frames_since_lock_seen += 1
                     else:
                         frames_since_lock_seen += 1
-                else:
-                    frames_since_lock_seen += 1
 
-                if frames_since_lock_seen >= LOCK_TIMEOUT_FRAMES:
-                    print(f"[SmartTracker] 🔓 Lock on id={locked_id} lost "
-                          f"({LOCK_TIMEOUT_FRAMES} absent frames) — re-probing …")
-                    locked_id              = None
-                    probe_frames_done      = 0
-                    frames_since_lock_seen = 0
-                    probe_votes.clear()
+                    if frames_since_lock_seen >= LOCK_TIMEOUT_FRAMES:
+                        print(f"[SmartTracker] 🔓 Lock on id={locked_id} lost "
+                              f"({LOCK_TIMEOUT_FRAMES} absent frames) — re-probing …")
+                        locked_id              = None
+                        probe_frames_done      = 0
+                        frames_since_lock_seen = 0
+                        probe_votes.clear()
 
-            raw_cx.append(cx)
+                # Linear interpolation for skipped frames between last_inference_idx and current frame
+                if last_inference_idx is not None:
+                    gap = len(raw_cx) - last_inference_idx
+                    if gap > 1:
+                        start_val = raw_cx[last_inference_idx]
+                        end_val = cx
+                        for k in range(1, gap):
+                            interp_val = int(round(start_val + (end_val - start_val) * (k / gap)))
+                            raw_cx[last_inference_idx + k] = interp_val
 
-            # ── Free all per-frame objects before the next cap.read() ─────────
-            # cv2.Mat objects are large numpy wrappers; Python's GC does not know
-            # their true byte size, so it delays collection without explicit del.
-            del frame, detections
+                raw_cx.append(cx)
+                last_inference_idx = len(raw_cx) - 1
+                del frame, detections
+            else:
+                # Skipped frame: hold last known cx (will be linearly interpolated on next inference frame)
+                cx = raw_cx[-1] if raw_cx else vid_w // 2
+                raw_cx.append(cx)
+                del frame
 
             # ── Periodic VRAM flush ───────────────────────────────────────────
             # At 30 fps, every 150 frames ≈ every 5 seconds of video.
@@ -313,7 +329,7 @@ def track_and_smooth(
     print(f"[SmartTracker] ✅ Done — {len(smoothed_cx)} frames, "
           f"active-detection rate: {quality}%")
 
-    return smoothed_cx, vid_w, vid_h
+    return smoothed_cx, vid_w, vid_h, quality
 
 
 def release_model() -> None:
