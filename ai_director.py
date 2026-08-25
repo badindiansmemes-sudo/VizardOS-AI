@@ -32,128 +32,368 @@ REQUEST_TIMEOUT  = 120.0        # seconds
 MAX_TRANSCRIPT_CHARS = 12000   # keep context length reasonable
 
 _TITLE_RULES = (
-    "Generate longer, highly engaging YouTube Shorts titles (around 10-15 words). "
-    "Do NOT give short 2-3 word titles. Write in Hindi (Devanagari). "
-    "Each title MUST end with 3-4 highly relevant viral hashtags "
-    "(e.g. #shorts #viral #trending #hindi). "
-    "Hashtags are part of the title string, not a separate field."
+    "STRICT VIRAL TITLE FORMAT RULES (VIZARD-STYLE HINDI CLICKBAIT):\n"
+    "1. Write in Hindi (Devanagari script).\n"
+    "2. Titles MUST invoke intense curiosity and high CTR, using high-converting formats like:\n"
+    "   - 'क्या [Topic] सच है? हैरान कर देने वाला सच #shorts #viral #trending'\n"
+    "   - '[Topic] की असली वजह जानकर दंग रह जाएंगे आप #shorts #viral #trending'\n"
+    "   - 'यह सच जानकर होश उड़ जाएंगे आपके! 😱 #shorts #viral #trending'\n"
+    "3. Keep title length strictly UNDER 60 CHARACTERS for maximum readability on mobile.\n"
+    "4. Append 3-4 viral hashtags at the end (#shorts #viral #trending #hindi)."
 )
+
+
+def _parse_keys(raw: Optional[str]) -> List[str]:
+    """Parse comma/newline separated API keys into a clean list of non-empty strings."""
+    if not raw:
+        return []
+    return [k.strip() for k in raw.replace("\n", ",").split(",") if k.strip()]
 
 
 # ---------------------------------------------------------------------------
 # Provider Implementation Functions
 # ---------------------------------------------------------------------------
 
-def _call_groq(system_prompt: str, user_prompt: str, api_key: str) -> str:
-    """
-    Call Groq API with Dynamic Free-Tier Model Routing.
-    Iterates over FREE_GROQ_MODELS. If a model fails (400, 403, 404, 429, etc.),
-    logs a warning and shifts to the next free model in the list.
-    """
+def _call_groq(system_prompt: str, user_prompt: str, api_keys: List[str]) -> str:
+    """Call Groq API with multi-key rotation and free-tier model routing."""
     from groq import Groq
 
-    client = Groq(api_key=api_key, timeout=REQUEST_TIMEOUT)
+    last_exc = None
+    for k_idx, key in enumerate(api_keys, start=1):
+        client = Groq(api_key=key, timeout=REQUEST_TIMEOUT)
+        for model_name in FREE_GROQ_MODELS:
+            try:
+                print(f"[AIDirector] Groq (Key {k_idx}/{len(api_keys)}) -> Model: {model_name}...")
+                resp = client.chat.completions.create(
+                    model=model_name,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    temperature=0.6,
+                    max_tokens=2800,
+                )
+                content = resp.choices[0].message.content
+                if content and content.strip():
+                    return content
+            except Exception as exc:
+                last_exc = exc
+                print(f"[AIDirector] ⚠️ Groq Key {k_idx} ({model_name}) failed ({type(exc).__name__}: {exc}), trying next...")
+                continue
+    raise RuntimeError(f"All Groq keys/models failed. Last error: {last_exc}")
+
+
+def _call_gemini(system_prompt: str, user_prompt: str, api_keys: List[str]) -> str:
+    """Call Google Gemini API with multi-key rotation targeting gemini-3.6-flash."""
+    import google.generativeai as genai
 
     last_exc = None
-    for model_name in FREE_GROQ_MODELS:
-        try:
-            print(f"[AIDirector] Trying Groq model: {model_name}...")
-            resp = client.chat.completions.create(
-                model=model_name,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                temperature=0.6,
-                max_tokens=2800,
-            )
-            content = resp.choices[0].message.content
-            if content and content.strip():
-                return content
-        except Exception as exc:
-            last_exc = exc
-            print(f"[AIDirector] ⚠️ Model {model_name} failed ({type(exc).__name__}: {exc}), shifting to next free model...")
-            continue
-
-    raise RuntimeError(f"All free Groq models in FREE_GROQ_MODELS failed. Last error: {last_exc}")
+    gemini_models = ["gemini-3.6-flash", "gemini-2.0-flash"]
+    for k_idx, key in enumerate(api_keys, start=1):
+        genai.configure(api_key=key)
+        for m_name in gemini_models:
+            try:
+                print(f"[AIDirector] Gemini (Key {k_idx}/{len(api_keys)}) -> Model: {m_name}...")
+                model = genai.GenerativeModel(
+                    model_name=m_name,
+                    system_instruction=system_prompt,
+                )
+                resp = model.generate_content(user_prompt)
+                if resp and resp.text:
+                    return resp.text
+            except Exception as exc:
+                last_exc = exc
+                print(f"[AIDirector] ⚠️ Gemini Key {k_idx} ({m_name}) failed ({type(exc).__name__}: {exc}), trying next...")
+                continue
+    raise RuntimeError(f"All Gemini keys failed. Last error: {last_exc}")
 
 
-def _call_gemini(system_prompt: str, user_prompt: str, api_key: str) -> str:
-    """Call Google Gemini API (model: gemini-1.5-flash)."""
-    import google.generativeai as genai
-    genai.configure(api_key=api_key)
-
-    # Try gemini-1.5-flash first, fallback to gemini-2.0-flash / gemini-pro
-    for m_name in ["gemini-1.5-flash", "gemini-2.0-flash", "gemini-pro"]:
-        try:
-            model = genai.GenerativeModel(
-                model_name=m_name,
-                system_instruction=system_prompt,
-            )
-            resp = model.generate_content(user_prompt)
-            if resp.text:
-                return resp.text
-        except Exception:
-            continue
-    raise RuntimeError("Gemini models failed to respond")
-
-
-def _call_openrouter(system_prompt: str, user_prompt: str, api_key: str) -> str:
-    """Call OpenRouter API via OpenAI client (model: meta-llama/llama-3.1-8b-instruct:free)."""
+def _call_openrouter(system_prompt: str, user_prompt: str, api_keys: List[str]) -> str:
+    """Call OpenRouter API with multi-key rotation prioritizing elite frontier reasoning models."""
     from openai import OpenAI
-    client = OpenAI(
-        base_url="https://openrouter.ai/api/v1",
-        api_key=api_key,
-        timeout=REQUEST_TIMEOUT,
-    )
 
     models_to_try = [
-        "meta-llama/llama-3.1-8b-instruct:free",
-        "meta-llama/llama-3.3-70b-instruct:free",
-        "mistralai/mistral-7b-instruct:free",
+        "nvidia/nemotron-3-ultra",
+        "nvidia/nemotron-3-super",
+        "thinkingmachines/inkling",
+        "zai/glm-5.2",
+        "poolside/laguna-xs-2.1",
+        "cohere/north-mini-code",
+        "minimax/m2.7",
+        "google/gemma-4-27b",
+        "openrouter/auto",
     ]
     last_exc = None
-    for model in models_to_try:
+    for k_idx, key in enumerate(api_keys, start=1):
+        client = OpenAI(
+            base_url="https://openrouter.ai/api/v1",
+            api_key=key,
+            timeout=REQUEST_TIMEOUT,
+        )
+        for model in models_to_try:
+            try:
+                print(f"[AIDirector] OpenRouter (Key {k_idx}/{len(api_keys)}) -> Model: {model}...")
+                resp = client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    temperature=0.6,
+                    max_tokens=2800,
+                )
+                content = resp.choices[0].message.content
+                if content and content.strip():
+                    return content
+            except Exception as exc:
+                last_exc = exc
+                print(f"[AIDirector] ⚠️ Primary top-tier model hit rate limit, promoting next elite model in queue... ({model} failed: {exc})")
+                continue
+    raise RuntimeError(f"All OpenRouter keys/models failed. Last error: {last_exc}")
+
+
+def _call_together(system_prompt: str, user_prompt: str, api_keys: List[str]) -> str:
+    """Call Together AI API with multi-key rotation."""
+    from openai import OpenAI
+
+    models = [
+        "meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo",
+        "meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo",
+    ]
+    last_exc = None
+    for k_idx, key in enumerate(api_keys, start=1):
+        client = OpenAI(
+            base_url="https://api.together.xyz/v1",
+            api_key=key,
+            timeout=REQUEST_TIMEOUT,
+        )
+        for m in models:
+            try:
+                print(f"[AIDirector] Together AI (Key {k_idx}/{len(api_keys)}) -> Model: {m}...")
+                resp = client.chat.completions.create(
+                    model=m,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    temperature=0.6,
+                    max_tokens=2800,
+                )
+                content = resp.choices[0].message.content
+                if content and content.strip():
+                    return content
+            except Exception as exc:
+                last_exc = exc
+                continue
+    raise RuntimeError(f"All Together AI keys failed. Last error: {last_exc}")
+
+
+def _call_cerebras(system_prompt: str, user_prompt: str, api_keys: List[str]) -> str:
+    """Call Cerebras API with multi-key rotation."""
+    from openai import OpenAI
+
+    last_exc = None
+    for k_idx, key in enumerate(api_keys, start=1):
+        client = OpenAI(
+            base_url="https://api.cerebras.ai/v1",
+            api_key=key,
+            timeout=REQUEST_TIMEOUT,
+        )
+        for m in ["llama3.1-70b", "llama3.1-8b"]:
+            try:
+                print(f"[AIDirector] Cerebras (Key {k_idx}/{len(api_keys)}) -> Model: {m}...")
+                resp = client.chat.completions.create(
+                    model=m,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    temperature=0.6,
+                    max_tokens=2800,
+                )
+                content = resp.choices[0].message.content
+                if content and content.strip():
+                    return content
+            except Exception as exc:
+                last_exc = exc
+                continue
+    raise RuntimeError(f"All Cerebras keys failed. Last error: {last_exc}")
+
+
+def _call_github(system_prompt: str, user_prompt: str, api_keys: List[str]) -> str:
+    """Call GitHub Models API with multi-key rotation."""
+    from openai import OpenAI
+
+    models = ["meta-llama-3.1-70b-instruct", "gpt-4o-mini"]
+    last_exc = None
+    for k_idx, key in enumerate(api_keys, start=1):
+        client = OpenAI(
+            base_url="https://models.inference.ai.azure.com",
+            api_key=key,
+            timeout=REQUEST_TIMEOUT,
+        )
+        for m in models:
+            try:
+                print(f"[AIDirector] GitHub Models (Key {k_idx}/{len(api_keys)}) -> Model: {m}...")
+                resp = client.chat.completions.create(
+                    model=m,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    temperature=0.6,
+                    max_tokens=2800,
+                )
+                content = resp.choices[0].message.content
+                if content and content.strip():
+                    return content
+            except Exception as exc:
+                last_exc = exc
+                continue
+    raise RuntimeError(f"All GitHub Models keys failed. Last error: {last_exc}")
+
+
+def _call_cloudflare(system_prompt: str, user_prompt: str, api_keys: List[str]) -> str:
+    """Call Cloudflare Workers AI with multi-key rotation."""
+    import urllib.request
+
+    last_exc = None
+    for k_idx, key in enumerate(api_keys, start=1):
+        parts = key.split(":")
+        account_id = parts[0] if len(parts) > 1 else os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
+        token = parts[1] if len(parts) > 1 else parts[0]
+
+        if not account_id or not token:
+            continue
+
+        url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/@cf/meta/llama-3.1-8b-instruct"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps({
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ]
+            }).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+        )
         try:
-            resp = client.chat.completions.create(
-                model=model,
+            print(f"[AIDirector] Cloudflare AI (Key {k_idx}/{len(api_keys)})...")
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+                res_data = json.loads(resp.read().decode("utf-8"))
+                text = res_data.get("result", {}).get("response", "")
+                if text and text.strip():
+                    return text
+        except Exception as exc:
+            last_exc = exc
+            continue
+    raise RuntimeError(f"All Cloudflare AI keys failed. Last error: {last_exc}")
+
+
+def _call_cohere(system_prompt: str, user_prompt: str, api_keys: List[str]) -> str:
+    """Call Cohere API with multi-key rotation."""
+    import cohere
+
+    last_exc = None
+    for k_idx, key in enumerate(api_keys, start=1):
+        try:
+            print(f"[AIDirector] Cohere (Key {k_idx}/{len(api_keys)})...")
+            co = cohere.ClientV2(api_key=key)
+            resp = co.chat(
+                model="command-r",
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
-                temperature=0.6,
-                max_tokens=2800,
             )
-            return resp.choices[0].message.content
+            text = resp.message.content[0].text
+            if text and text.strip():
+                return text
         except Exception as exc:
             last_exc = exc
             continue
-    raise RuntimeError(f"OpenRouter models failed. Last error: {last_exc}")
+    raise RuntimeError(f"All Cohere keys failed. Last error: {last_exc}")
 
 
-def _call_cohere(system_prompt: str, user_prompt: str, api_key: str) -> str:
-    """Call Cohere API (model: command-r)."""
-    import cohere
+def _call_ollama(system_prompt: str, user_prompt: str, ollama_endpoint: str = "http://localhost:11434") -> str:
+    """Call local Ollama endpoint (http://localhost:11434/api/generate) as local fallback."""
+    import urllib.request
+
+    url = f"{ollama_endpoint.rstrip('/')}/api/generate"
+    payload = {
+        "model": "llama3",
+        "system": system_prompt,
+        "prompt": user_prompt,
+        "stream": False,
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
     try:
-        co = cohere.ClientV2(api_key=api_key)
-        resp = co.chat(
-            model="command-r",
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            temperature=0.6,
-        )
-        return resp.message.content[0].text
+        print(f"[AIDirector] 🦙 Attempting Local Ollama Fallback -> {url}...")
+        with urllib.request.urlopen(req, timeout=120.0) as resp:
+            res_data = json.loads(resp.read().decode("utf-8"))
+            response_text = res_data.get("response", "")
+            if response_text and response_text.strip():
+                return response_text
     except Exception as exc:
-        # Fallback to legacy v1 client if v2 fails
-        co = cohere.Client(api_key=api_key)
-        resp = co.chat(
-            model="command-r",
-            preamble=system_prompt,
-            message=user_prompt,
-        )
-        return resp.text
+        print(f"[AIDirector] ⚠️ Local Ollama call failed ({exc}).")
+        raise RuntimeError(f"Ollama local fallback failed: {exc}")
+    raise RuntimeError("Ollama returned empty response.")
+
+
+def generate_seo_metadata_file(
+    title: str,
+    reasoning: str = "",
+    tags: Optional[List[str]] = None,
+    virality_score: int = 85,
+    out_metadata_path: str = "",
+) -> str:
+    """
+    Generate an optimized metadata.txt file in the output folder containing:
+    - Optimized YouTube Shorts Title
+    - Short engaging description
+    - Virality score
+    - 5-7 trending hashtags (#shorts #viral #trending #podcast #hindi #fyp #shortsfeed)
+    """
+    clean_tags = [str(t).strip().lstrip("#") for t in (tags or []) if str(t).strip()]
+    if not clean_tags:
+        clean_tags = ["shorts", "viral", "trending", "podcast", "hindi", "fyp", "shortsfeed"]
+
+    hashtag_str = " ".join([f"#{t}" for t in clean_tags[:7]])
+    if "#shorts" not in hashtag_str.lower():
+        hashtag_str += " #shorts #viral #trending"
+
+    clean_title = (title or "").strip().strip('"').strip("'")
+    if not clean_title:
+        clean_title = "Dekho Kya Hua #shorts #viral #trending"
+
+    content = (
+        "==================================================\n"
+        "YOUTUBE SHORTS METADATA & SEO\n"
+        "==================================================\n"
+        f"TITLE:\n{clean_title}\n\n"
+        f"DESCRIPTION:\n{reasoning if reasoning else clean_title}\n\n"
+        f"VIRALITY SCORE: {virality_score}/100\n\n"
+        f"HASHTAGS:\n{hashtag_str}\n"
+        "==================================================\n"
+    )
+
+    if out_metadata_path:
+        try:
+            os.makedirs(os.path.dirname(out_metadata_path), exist_ok=True)
+            with open(out_metadata_path, "w", encoding="utf-8") as f:
+                f.write(content)
+            print(f"[AIDirector] 📄 SEO metadata saved: {out_metadata_path}")
+        except Exception as exc:
+            print(f"[AIDirector] ⚠️ Could not write metadata file: {exc}")
+
+    return content
 
 
 # ---------------------------------------------------------------------------
@@ -165,50 +405,71 @@ def get_ai_response(
     user_prompt: str,
     keys_dict: Optional[dict] = None,
     auto_fallback: bool = True,
+    enable_ollama_fallback: bool = False,
 ) -> Optional[str]:
     """
-    Execute LLM prompt with multi-provider fallback.
-    Priority order: 1. Groq -> 2. Gemini -> 3. OpenRouter -> 4. Cohere.
-
-    Returns raw response string from the first successful API call, or None if all fail.
+    Execute LLM prompt with multi-key rotation and multi-provider fallback.
+    Supported providers: Groq, Gemini, OpenRouter, Together AI, Cerebras, GitHub Models, Cloudflare, Cohere, Local Ollama.
     """
     providers = []
 
-    groq_key       = (keys_dict.get("groq") if keys_dict else None) or os.environ.get("GROQ_API_KEY")
-    gemini_key     = (keys_dict.get("gemini") if keys_dict else None) or os.environ.get("GEMINI_API_KEY")
-    openrouter_key = (keys_dict.get("openrouter") if keys_dict else None) or os.environ.get("OPENROUTER_API_KEY")
-    cohere_key     = (keys_dict.get("cohere") if keys_dict else None) or os.environ.get("COHERE_API_KEY")
+    def get_keys(name: str, env_var: str) -> List[str]:
+        raw = (keys_dict.get(name) if keys_dict else None) or os.environ.get(env_var, "")
+        return _parse_keys(raw)
 
-    if groq_key and groq_key.strip():
-        providers.append(("Groq", _call_groq, groq_key.strip()))
-    if gemini_key and gemini_key.strip():
-        providers.append(("Gemini", _call_gemini, gemini_key.strip()))
-    if openrouter_key and openrouter_key.strip():
-        providers.append(("OpenRouter", _call_openrouter, openrouter_key.strip()))
-    if cohere_key and cohere_key.strip():
-        providers.append(("Cohere", _call_cohere, cohere_key.strip()))
+    # ── Tier 1: Top-Tier Priority Models (Ox Alpha & Gemini 2.0 Flash) ────
+    openrouter_keys = get_keys("openrouter", "OPENROUTER_API_KEY")
+    gemini_keys     = get_keys("gemini", "GEMINI_API_KEY")
+
+    if openrouter_keys:
+        providers.append(("OpenRouter", _call_openrouter, openrouter_keys))
+    if gemini_keys:
+        providers.append(("Gemini", _call_gemini, gemini_keys))
+
+    # ── Tier 2: Fallback Backup Pool ──────────────────────────────────────
+    groq_keys       = get_keys("groq", "GROQ_API_KEY")
+    together_keys   = get_keys("together", "TOGETHER_API_KEY")
+    cerebras_keys   = get_keys("cerebras", "CEREBRAS_API_KEY")
+    github_keys     = get_keys("github", "GITHUB_API_KEY")
+    cloudflare_keys = get_keys("cloudflare", "CLOUDFLARE_API_KEY")
+    cohere_keys     = get_keys("cohere", "COHERE_API_KEY")
+
+    if groq_keys:
+        providers.append(("Groq", _call_groq, groq_keys))
+    if together_keys:
+        providers.append(("Together AI", _call_together, together_keys))
+    if cerebras_keys:
+        providers.append(("Cerebras", _call_cerebras, cerebras_keys))
+    if github_keys:
+        providers.append(("GitHub Models", _call_github, github_keys))
+    if cloudflare_keys:
+        providers.append(("Cloudflare AI", _call_cloudflare, cloudflare_keys))
+    if cohere_keys:
+        providers.append(("Cohere", _call_cohere, cohere_keys))
+
+    enable_ollama = enable_ollama_fallback or (os.environ.get("ENABLE_OLLAMA_FALLBACK", "False").lower() in ("true", "1", "yes"))
+    if enable_ollama:
+        providers.append(("Local Ollama", lambda sys_p, usr_p, _: _call_ollama(sys_p, usr_p), ["dummy"]))
 
     if not providers:
-        print("[AIDirector] ⚠️ No API keys available for Groq, Gemini, OpenRouter, or Cohere.")
+        print("[AIDirector] ⚠️ No API keys or Ollama fallback configured.")
         return None
 
     if not auto_fallback:
         providers = providers[:1]
 
-    for name, func, key in providers:
+    for name, func, keys in providers:
         try:
             print(f"[AIDirector] Attempting LLM request via {name}...")
-            text = func(system_prompt, user_prompt, key)
+            text = func(system_prompt, user_prompt, keys)
             if text and text.strip():
                 print(f"[AIDirector] ✅ Success via provider: {name}")
                 return text
         except Exception as exc:
-            print(f"[AIDirector] ⚠️  Provider '{name}' failed: {exc}")
-            if auto_fallback and len(providers) > 1:
-                print("[AIDirector] 🔄 Automatically shifting to next available API provider...")
+            print(f"[AIDirector] ⚠️ Primary top-tier model hit rate limit, promoting next elite model in queue... ({name} failed: {exc})")
             continue
 
-    print("[AIDirector] ❌ All configured AI providers failed — falling back to math pipeline.")
+    print("[AIDirector] ❌ All configured AI providers/keys failed — falling back to math pipeline.")
     return None
 
 
@@ -313,6 +574,7 @@ def ai_select_and_refine_clips(
     vibe: str = "🚀 General Viral",
     keys_dict: Optional[dict] = None,
     auto_fallback: bool = True,
+    enable_ollama_fallback: bool = False,
 ) -> Optional[List[Dict]]:
     """
     Select top_n viral moments using Sliding Window Chunking across full transcripts.
@@ -361,6 +623,7 @@ def ai_select_and_refine_clips(
             '    "end": <float seconds>,\n'
             '    "virality_score": <int 0-100>,\n'
             '    "reasoning": "<one short line, in Hindi, on why this hooks viewers>",\n'
+            '    "visual_keyword": "<single English search keyword for background B-roll matching emotional tone e.g. nature, rain, fire, meditation, mountain, gaming, urban, space>",\n'
             '    "titles": [\n'
             '      "<10-15 word Hindi title ending with #shorts #viral #trending #hindi>",\n'
             '      "<title 2>",\n'
@@ -371,7 +634,13 @@ def ai_select_and_refine_clips(
             "]"
         )
 
-        raw = get_ai_response(system_prompt, user_prompt, keys_dict=keys_dict, auto_fallback=auto_fallback)
+        raw = get_ai_response(
+            system_prompt,
+            user_prompt,
+            keys_dict=keys_dict,
+            auto_fallback=auto_fallback,
+            enable_ollama_fallback=enable_ollama_fallback,
+        )
         if not raw:
             continue
 
@@ -400,6 +669,7 @@ def ai_select_and_refine_clips(
 
         titles = _normalize_titles(item.get("titles"), limit=3)
         tags   = [str(t).strip().lstrip("#") for t in (item.get("tags") or []) if str(t).strip()][:6]
+        vk     = str(item.get("visual_keyword", "relaxing nature")).strip().lower()
 
         try:
             vscore = int(item.get("virality_score", 0))
@@ -412,6 +682,7 @@ def ai_select_and_refine_clips(
             "end":            round(end, 2),
             "virality_score": vscore,
             "reasoning":      str(item.get("reasoning", "")).strip(),
+            "visual_keyword": vk if vk else "relaxing nature",
             "titles":         titles,
             "tags":           tags,
         })

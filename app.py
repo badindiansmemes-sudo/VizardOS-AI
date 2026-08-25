@@ -47,9 +47,35 @@ from dotenv import load_dotenv
 load_dotenv()  # Load GROQ_API_KEY (and any other secrets) from .env
 
 import os
-import torch  # MUST be first import — pins PyTorch's cuDNN DLLs before
-              # ctranslate2/faster-whisper (prevents cudnnGetLibConfig 127)
+import torch
 import asyncio
+import socket
+import sys
+import logging
+
+
+class SuppressSocketSendError(logging.Filter):
+    def filter(self, record):
+        return "socket.send() raised exception" not in record.getMessage()
+
+
+logging.getLogger().addFilter(SuppressSocketSendError())
+logging.getLogger("uvicorn.error").addFilter(SuppressSocketSendError())
+logging.getLogger("websockets.server").addFilter(SuppressSocketSendError())
+
+if sys.platform == "win32":
+    from asyncio.proactor_events import _ProactorBasePipeTransport
+
+    def silent_call_connection_lost(self, exc):
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        self._sock.close()
+
+    _ProactorBasePipeTransport._call_connection_lost = silent_call_connection_lost
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
 import tempfile
 import time
 import traceback
@@ -107,6 +133,61 @@ VIBE_OPTIONS = [
     "🧠 Educational / Podcast",
 ]
 
+PROFILES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "profiles.json")
+
+DEFAULT_PROFILES = {
+    "Default": {
+        "vibe": "🚀 General Viral",
+        "language": "Hindi",
+        "subtitle_style": "MrBeast Dynamic",
+    },
+    "Sigma / Motivational": {
+        "vibe": "🗿 Sigma / Motivational",
+        "language": "Hindi",
+        "subtitle_style": "MrBeast Dynamic",
+    },
+    "Comedy / Roast": {
+        "vibe": "😂 Comedy / Roast",
+        "language": "Hindi",
+        "subtitle_style": "MrBeast Dynamic",
+    },
+    "Educational / Podcast": {
+        "vibe": "🧠 Educational / Podcast",
+        "language": "English (Translate)",
+        "subtitle_style": "Classic Static",
+    },
+}
+
+
+def load_profiles() -> dict:
+    if not os.path.exists(PROFILES_PATH):
+        try:
+            with open(PROFILES_PATH, "w", encoding="utf-8") as f:
+                json.dump(DEFAULT_PROFILES, f, indent=2)
+        except Exception:
+            pass
+        return DEFAULT_PROFILES
+    try:
+        with open(PROFILES_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else DEFAULT_PROFILES
+    except Exception:
+        return DEFAULT_PROFILES
+
+
+def get_profile_names() -> list[str]:
+    profiles = load_profiles()
+    return list(profiles.keys())
+
+
+def load_profile_settings(profile_name: str) -> tuple[str, str, str]:
+    profiles = load_profiles()
+    p = profiles.get(profile_name, DEFAULT_PROFILES.get("Default", {}))
+    vibe = p.get("vibe", "🚀 General Viral")
+    lang = p.get("language", "Hindi")
+    sub  = p.get("subtitle_style", "MrBeast Dynamic")
+    return vibe, lang, sub
+
 
 def _persist_api_keys(keys_dict: dict) -> None:
     """Set API keys in process env and upsert them into the root .env file."""
@@ -114,7 +195,12 @@ def _persist_api_keys(keys_dict: dict) -> None:
         "groq":       "GROQ_API_KEY",
         "gemini":     "GEMINI_API_KEY",
         "openrouter": "OPENROUTER_API_KEY",
+        "together":   "TOGETHER_API_KEY",
+        "cerebras":   "CEREBRAS_API_KEY",
+        "github":     "GITHUB_API_KEY",
+        "cloudflare": "CLOUDFLARE_API_KEY",
         "cohere":     "COHERE_API_KEY",
+        "pexels":     "PEXELS_API_KEY",
     }
 
     lines: list[str] = []
@@ -140,6 +226,43 @@ def _persist_api_keys(keys_dict: dict) -> None:
     with open(_ENV_PATH, "w", encoding="utf-8") as f:
         f.write("\n".join(lines).rstrip() + "\n")
     print("[App] ✅ API keys saved to .env")
+
+
+def save_all_keys(
+    groq: str,
+    gemini: str,
+    openrouter: str,
+    together: str,
+    cerebras: str,
+    github: str,
+    cloudflare: str,
+    cohere: str,
+    pexels: str,
+) -> str:
+    """
+    Bulletproof API Key Saver:
+    1. Permanently updates/appends keys into root .env file.
+    2. Instantly updates active os.environ memory for immediate detection without restarting.
+    3. Displays popup info notification and status markdown.
+    """
+    keys_dict = {
+        "groq": groq,
+        "gemini": gemini,
+        "openrouter": openrouter,
+        "together": together,
+        "cerebras": cerebras,
+        "github": github,
+        "cloudflare": cloudflare,
+        "cohere": cohere,
+        "pexels": pexels,
+    }
+    _persist_api_keys(keys_dict)
+    msg = "✅ **API Keys successfully saved to `.env` and applied to active memory!**"
+    try:
+        gr.Info("✅ API Keys successfully saved and applied!")
+    except Exception:
+        pass
+    return msg
 
 # ---------------------------------------------------------------------------
 # _emit helper
@@ -207,7 +330,12 @@ def run_pipeline(
     groq_api_key:        str,
     gemini_api_key:      str,
     openrouter_api_key:  str,
+    together_api_key:    str,
+    cerebras_api_key:    str,
+    github_api_key:      str,
+    cloudflare_api_key:  str,
     cohere_api_key:      str,
+    pexels_api_key:      str,
     enable_auto_fallback: bool,
     enable_face_crop:    bool,
     enable_subtitles:    bool,
@@ -216,43 +344,55 @@ def run_pipeline(
     enable_progress_bar: bool,
     enable_jump_cuts:    bool,
     enable_ai_director:  bool,
+    enable_ollama_fallback: bool = False,
+    enable_split_screen: bool = False,
+    enable_camouflage:   bool = False,
+    enable_ai_hook:      bool = False,
     progress: gr.Progress = gr.Progress(track_tqdm=True),
 ):
     """
     Full pipeline — streams 27-tuple updates to the Gradio UI.
-
-    Each yield is one _emit() call so the exact same tuple structure is
-    always returned, regardless of which stage we're at.
-
-    mode == "📌 Manual Link" → uses `url` directly.
-    mode == "🔍 Auto-Search" → builds "ytsearch1:<keyword>" inside downloader.py.
     """
     # ── Persist / hot-swap API keys from the UI ─────────────────────────────
     keys_dict = {
         "groq":       groq_api_key,
         "gemini":     gemini_api_key,
         "openrouter": openrouter_api_key,
+        "together":   together_api_key,
+        "cerebras":   cerebras_api_key,
+        "github":     github_api_key,
+        "cloudflare": cloudflare_api_key,
         "cohere":     cohere_api_key,
+        "pexels":     pexels_api_key,
     }
     _persist_api_keys(keys_dict)
 
-    # ── Resolve the input source depending on mode ───────────────────────────
-    is_search = (mode == "🔍 Auto-Search")
+    # ── Resolve the input source depending on mode & URL format ──────────────
+    def _is_direct_video_url_or_id(s: str) -> bool:
+        clean = s.strip()
+        if "youtube.com" in clean or "youtu.be" in clean or clean.startswith("http://") or clean.startswith("https://"):
+            return True
+        if len(clean) == 11 and re.match(r"^[A-Za-z0-9_-]{11}$", clean):
+            return True
+        return False
+
+    raw_input = (keyword if mode == "🔍 Auto-Search" else url).strip()
+    is_search = (mode == "🔍 Auto-Search") or not _is_direct_video_url_or_id(raw_input)
 
     if is_search:
-        query = keyword.strip()
+        query = raw_input
         if not query:
             yield _emit("❌ Please enter a search keyword.")
             return
-        source = None   # will be resolved below
+        source = None
     else:
-        source = url.strip()
+        source = raw_input
         if not source:
-            yield _emit("❌ Please enter a valid URL.")
+            yield _emit("❌ Please enter a valid YouTube URL.")
             return
 
     try:
-        # ── 0. Duplicate guard (+ smart Auto-Search bypass) ──────────────────
+        # ── 0. Duplicate guard (only checks real video IDs) ─────────────────
         progress(0.02, desc="Checking duplicate guard …")
 
         if is_search:
@@ -280,7 +420,7 @@ def run_pipeline(
             video_id, _peek_title = fetch_video_info(source)
             history = load_history()
 
-            if video_id in history:
+            if video_id in history and video_id not in ("search_target", "direct_input", "unknown") and len(video_id) <= 20:
                 entry = history[video_id]
                 yield _emit(
                     "⚠️  Vansh Bhai, yeh video aap pehle hi process kar chuke ho!\n\n"
@@ -423,6 +563,7 @@ def run_pipeline(
                 # AI Director already wrote titles/tags/reasoning for this clip.
                 ca["tags"]     = ai_meta["tags"] or ca["tags"]
                 ca["titles"]   = ai_meta["titles"]
+                ca["visual_keyword"] = ai_meta.get("visual_keyword", "relaxing nature")
                 ca["tags_display"]   = (
                     "  ".join(f"#{t.replace(' ', '')}" for t in ca["tags"])
                     if ca["tags"] else ca["tags_display"]
@@ -440,14 +581,19 @@ def run_pipeline(
                 )
                 if ai_titles:
                     ca["titles"] = ai_titles["titles"]
+                    ca["visual_keyword"] = ai_titles.get("visual_keyword", "relaxing nature")
                     if ai_titles.get("tags"):
                         ca["tags"] = ai_titles["tags"]
                         ca["tags_display"] = "  ".join(f"#{t.replace(' ', '')}" for t in ca["tags"])
                     ca["titles_display"] = "\n".join(f"{j+1}.  {t}" for j, t in enumerate(ca["titles"]))
 
+            if "visual_keyword" not in ca:
+                ca["visual_keyword"] = "relaxing nature"
+
             per_clip.append(ca)
             print(
                 f"[Analytics] Clip #{i+1}: score={ca['score']}/100  "
+                f"visual_keyword='{ca['visual_keyword']}'  "
                 f"tags={ca['tags']}  "
                 f"words={len(ca['clip_text'].split())}"
             )
@@ -462,6 +608,7 @@ def run_pipeline(
                 "tags_display":   "(clip not available)",
                 "titles":         [],
                 "titles_display": "(clip not available)",
+                "visual_keyword": "relaxing nature",
                 "clip_text":      "",
             })
         while len(top_clips) < NUM_CLIPS:
@@ -518,6 +665,8 @@ def run_pipeline(
             else:
                 valid_clips.append((s, e, sc))
 
+        v_keywords = [c.get("visual_keyword", "relaxing nature") for c in per_clip]
+
         built_paths = build_all_clips(
             source_video        = video_path,
             clips               = valid_clips,
@@ -529,6 +678,11 @@ def run_pipeline(
             enable_jump_cuts    = enable_jump_cuts,
             use_emoji           = enable_emoji,
             subtitle_style      = subtitle_style,
+            enable_split_screen = enable_split_screen,
+            enable_camouflage   = enable_camouflage,
+            enable_ai_hook      = enable_ai_hook,
+            visual_keywords     = v_keywords,
+            pexels_api_key      = pexels_api_key,
             timestamp           = ts,
         )
 
@@ -817,39 +971,15 @@ with gr.Blocks(title="VizardOS AI") as demo:
             # ── Right: settings stacked neatly ─────────────────────────────────
             with gr.Column(scale=1, elem_classes=["settings-panel"]):
 
-                gr.Markdown("### ⚙️ Settings")
+                gr.Markdown("### ⚙️ Quick Settings")
+                gr.Markdown("💡 *Tip: Add & rotate multiple API keys in the **🗝️ API Key Vault** tab!*")
 
-                groq_key_box = gr.Textbox(
-                    label       = "Groq API Key",
-                    type        = "password",
-                    value       = os.environ.get("GROQ_API_KEY", ""),
-                    placeholder = "gsk_…",
-                    info        = "Required for Groq Cloud transcription & primary AI Director. Saved to .env on run.",
+                profile_dropdown = gr.Dropdown(
+                    choices = get_profile_names(),
+                    value   = "Default",
+                    label   = "📁 Channel Preset Profile",
+                    info    = "Load pre-saved channel UI presets.",
                 )
-
-                with gr.Accordion("⚙️ Advanced API Settings (Multi-Provider Fallback)", open=False):
-                    gemini_key_box = gr.Textbox(
-                        label       = "Google Gemini API Key",
-                        type        = "password",
-                        value       = os.environ.get("GEMINI_API_KEY", ""),
-                        placeholder = "AIzaSy…",
-                    )
-                    openrouter_key_box = gr.Textbox(
-                        label       = "OpenRouter API Key",
-                        type        = "password",
-                        value       = os.environ.get("OPENROUTER_API_KEY", ""),
-                        placeholder = "sk-or-v1-…",
-                    )
-                    cohere_key_box = gr.Textbox(
-                        label       = "Cohere API Key",
-                        type        = "password",
-                        value       = os.environ.get("COHERE_API_KEY", ""),
-                        placeholder = "...",
-                    )
-                    auto_fallback_cb = gr.Checkbox(
-                        label       = "🔄 Enable Auto-Fallback (If one API fails, automatically try the next available one)",
-                        value       = True,
-                    )
 
                 model_radio = gr.Radio(
                     choices = [
@@ -901,6 +1031,25 @@ with gr.Blocks(title="VizardOS AI") as demo:
                 label="🤖 AI Director (Groq — story-aware clip picks + AI titles)",
                 info="Needs GROQ_API_KEY (UI field or .env). Falls back to math-only if unavailable.",
             )
+            chk_ollama_fallback = gr.Checkbox(
+                value=False,
+                label="🦙 Enable Local Ollama Fallback (http://localhost:11434)",
+                info="Seamlessly route prompts to local Ollama if cloud API keys fail.",
+            )
+
+        with gr.Accordion("🛡️ Anti-Copyright & Monetization Safe Mode", open=False):
+            chk_split_screen = gr.Checkbox(
+                value=False,
+                label="Enable Split-Screen (Adds satisfying/nature video at the bottom)",
+            )
+            chk_camouflage = gr.Checkbox(
+                value=False,
+                label="Enable Audio/Color Camouflage (1.05x speed, color shift, 10% BGM)",
+            )
+            chk_ai_hook = gr.Checkbox(
+                value=False,
+                label="Add Transformative Hook (Adds a 2-second context text/intro at the start)",
+            )
 
         # Toggle URL ↔ Keyword input when the mode radio changes
         def _on_mode_change(mode: str):
@@ -914,6 +1063,16 @@ with gr.Blocks(title="VizardOS AI") as demo:
             fn      = _on_mode_change,
             inputs  = [mode_radio],
             outputs = [url_input, keyword_input],
+        )
+
+        def _on_profile_change(p_name: str):
+            vibe, lang, sub = load_profile_settings(p_name)
+            return vibe, lang, sub
+
+        profile_dropdown.change(
+            fn      = _on_profile_change,
+            inputs  = [profile_dropdown],
+            outputs = [vibe_dropdown, lang_dropdown, subtitle_style],
         )
 
         # ── Generated clips & analytics (full width below the input row) ───────
@@ -1064,16 +1223,120 @@ with gr.Blocks(title="VizardOS AI") as demo:
                     elem_classes=["section-header"])
         color_out = gr.HTML()
 
-        # ── Wire-up (27 outputs) ─────────────────────────────────────────────
+    with gr.Tab("🗝️ API Key Vault (Multi-Account Support)"):
+        gr.Markdown(
+            """## 🗝️ Multi-Provider API Key Vault (Auto Key Rotation)
+
+Paste **multiple API keys** per provider separated by commas or newlines (e.g. `key1, key2, key3`).  
+VizardOS AI will automatically rotate through keys when rate limits (429/403) occur on key1!
+"""
+        )
+        with gr.Row():
+            groq_key_box = gr.TextArea(
+                label="Groq API Keys (Comma-separated)",
+                value=os.environ.get("GROQ_API_KEY", ""),
+                placeholder="gsk_key1, gsk_key2, gsk_key3...",
+                lines=3,
+                info="Paste multiple Groq keys for automatic rate-limit rotation.",
+            )
+            gemini_key_box = gr.TextArea(
+                label="Google AI Studio (Gemini) API Keys",
+                value=os.environ.get("GEMINI_API_KEY", ""),
+                placeholder="AIzaSy1..., AIzaSy2...",
+                lines=3,
+                info="Paste multiple Google Gemini keys.",
+            )
+        with gr.Row():
+            openrouter_key_box = gr.TextArea(
+                label="OpenRouter API Keys",
+                value=os.environ.get("OPENROUTER_API_KEY", ""),
+                placeholder="sk-or-v1-key1, sk-or-v1-key2...",
+                lines=3,
+                info="Paste multiple OpenRouter keys.",
+            )
+            together_key_box = gr.TextArea(
+                label="Together AI API Keys",
+                value=os.environ.get("TOGETHER_API_KEY", ""),
+                placeholder="together_key1, together_key2...",
+                lines=3,
+                info="Paste multiple Together AI keys.",
+            )
+        with gr.Row():
+            cerebras_key_box = gr.TextArea(
+                label="Cerebras API Keys",
+                value=os.environ.get("CEREBRAS_API_KEY", ""),
+                placeholder="csk-key1, csk-key2...",
+                lines=3,
+                info="Paste multiple Cerebras keys.",
+            )
+            github_key_box = gr.TextArea(
+                label="GitHub Models API Keys",
+                value=os.environ.get("GITHUB_API_KEY", ""),
+                placeholder="ghp_key1, ghp_key2...",
+                lines=3,
+                info="Paste multiple GitHub Models keys.",
+            )
+        with gr.Row():
+            cloudflare_key_box = gr.TextArea(
+                label="Cloudflare Workers AI API Keys",
+                value=os.environ.get("CLOUDFLARE_API_KEY", ""),
+                placeholder="account_id:token1, account_id:token2...",
+                lines=2,
+                info="Paste multiple Cloudflare AI keys (format: account_id:token or token).",
+            )
+            cohere_key_box = gr.TextArea(
+                label="Cohere API Keys",
+                value=os.environ.get("COHERE_API_KEY", ""),
+                placeholder="cohere_key1, cohere_key2...",
+                lines=2,
+                info="Paste multiple Cohere keys.",
+            )
+            pexels_key_box = gr.TextArea(
+                label="Pexels API Key (Context-Aware Vertical B-Roll)",
+                value=os.environ.get("PEXELS_API_KEY", ""),
+                placeholder="563492ad6f91700001000...",
+                lines=2,
+                info="Enables AI context-aware HD vertical video downloads for Split-Screen mode.",
+            )
+
+        with gr.Row():
+            save_keys_btn = gr.Button("💾 Save API Keys permanently", variant="primary")
+        save_status_box = gr.Markdown()
+
+        save_keys_btn.click(
+            fn=save_all_keys,
+            inputs=[
+                groq_key_box,
+                gemini_key_box,
+                openrouter_key_box,
+                together_key_box,
+                cerebras_key_box,
+                github_key_box,
+                cloudflare_key_box,
+                cohere_key_box,
+                pexels_key_box,
+            ],
+            outputs=[save_status_box],
+        )
+
+        auto_fallback_cb = gr.Checkbox(
+            label="🔄 Enable Multi-Provider Auto-Fallback (Try next provider if all keys of current provider fail)",
+            value=True,
+        )
+
         def _wrapper(
             mode, url, keyword, dur, model, lang, vibe, sub_style,
-            groq_key, gemini_key, openrouter_key, cohere_key, auto_fallback,
-            face, subs, emoji, sfx, bar, jumpcut, ai_dir,
+            groq_key, gemini_key, openrouter_key, together_key, cerebras_key, github_key, cf_key, cohere_key, pexels_key,
+            auto_fallback,
+            face, subs, emoji, sfx, bar, jumpcut, ai_dir, ollama_fb,
+            chk_split, chk_camo, chk_hook,
         ):
             for result in run_pipeline(
                 mode, url, keyword, dur, model, lang, vibe, sub_style,
-                groq_key, gemini_key, openrouter_key, cohere_key, auto_fallback,
-                face, subs, emoji, sfx, bar, jumpcut, ai_dir,
+                groq_key, gemini_key, openrouter_key, together_key, cerebras_key, github_key, cf_key, cohere_key, pexels_key,
+                auto_fallback,
+                face, subs, emoji, sfx, bar, jumpcut, ai_dir, ollama_fb,
+                chk_split, chk_camo, chk_hook,
             ):
                 yield result
 
@@ -1083,9 +1346,11 @@ with gr.Blocks(title="VizardOS AI") as demo:
                 mode_radio, url_input, keyword_input,
                 clip_dur_slider, model_radio, lang_dropdown,
                 vibe_dropdown, subtitle_style,
-                groq_key_box, gemini_key_box, openrouter_key_box, cohere_key_box, auto_fallback_cb,
+                groq_key_box, gemini_key_box, openrouter_key_box, together_key_box, cerebras_key_box, github_key_box, cloudflare_key_box, cohere_key_box, pexels_key_box,
+                auto_fallback_cb,
                 face_crop_cb, subtitles_cb, emoji_cb, sfx_cb, progress_bar_cb,
-                jumpcut_cb, ai_director_cb,
+                jumpcut_cb, ai_director_cb, chk_ollama_fallback,
+                chk_split_screen, chk_camouflage, chk_ai_hook,
             ],
             outputs = [
                 status_box,
@@ -1263,7 +1528,7 @@ We offer three ways to process your videos depending on your PC's power:
 
 
 # ---------------------------------------------------------------------------
-# Entry point
+# Pipe ── Main Entrypoint for Gradio UI
 # ---------------------------------------------------------------------------
 
 def _silence_winerror_10054(loop, context):

@@ -21,25 +21,82 @@ from PIL import Image, ImageDraw, ImageFont, ImageFilter
 THUMB_W, THUMB_H = 1080, 1920   # matches the 9:16 vertical output
 _CANDIDATE_SAMPLES = 6          # frames scanned per clip to pick the best one
 
-def _load_font(size: int = 80):
+import os
+import urllib.request
+import textwrap
+from typing import List, Optional, Tuple
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
+
+THUMB_W, THUMB_H = 1080, 1920   # matches the 9:16 vertical output
+_CANDIDATE_SAMPLES = 6          # frames scanned per clip to pick the best one
+
+import ssl
+
+FONT_NOTO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "NotoSansDevanagari-Bold.ttf")
+NOTO_DEV_URL = "https://raw.githubusercontent.com/googlefonts/noto-fonts/main/hinted/ttf/NotoSansDevanagari/NotoSansDevanagari-Bold.ttf"
+
+
+def _ensure_noto_font() -> Optional[str]:
+    """Download NotoSansDevanagari-Bold.ttf if not present locally."""
+    if os.path.exists(FONT_NOTO_PATH):
+        return FONT_NOTO_PATH
     try:
-        return ImageFont.truetype("C:\\Windows\\Fonts\\nirmalab.ttf", size=size) # Nirmala Bold
-    except Exception:
+        print("[ThumbnailGenerator] 📥 Downloading NotoSansDevanagari-Bold.ttf for Hindi font support...")
+        ssl_ctx = ssl._create_unverified_context()
+        req = urllib.request.Request(
+            NOTO_DEV_URL,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        )
+        with urllib.request.urlopen(req, context=ssl_ctx) as resp, open(FONT_NOTO_PATH, "wb") as out_f:
+            out_f.write(resp.read())
+        print("[ThumbnailGenerator] ✅ NotoSansDevanagari-Bold.ttf downloaded successfully!")
+        return FONT_NOTO_PATH
+    except Exception as exc:
+        print(f"[ThumbnailGenerator] ⚠️ Could not download NotoSansDevanagari font: {exc}")
+        return None
+
+
+def _load_font(size: int = 100):
+    """
+    Robust Devanagari/Hindi font loading mechanism using absolute Windows paths:
+    1. Windows system Hindi fonts (Nirmala UI / Mangal)
+    2. Auto-downloaded NotoSansDevanagari-Bold.ttf
+    3. Default PIL fallback
+    """
+    win_fonts = [
+        r"C:\Windows\Fonts\nirmalab.ttf",
+        r"C:\Windows\Fonts\nirmala.ttf",
+        r"C:\Windows\Fonts\mangalb.ttf",
+        r"C:\Windows\Fonts\mangal.ttf",
+    ]
+    for font_path in win_fonts:
+        if os.path.exists(font_path):
+            try:
+                return ImageFont.truetype(font_path, size=size)
+            except Exception:
+                continue
+
+    noto_path = _ensure_noto_font()
+    if noto_path and os.path.exists(noto_path):
         try:
-            return ImageFont.truetype("C:\\Windows\\Fonts\\nirmala.ttf", size=size)
+            return ImageFont.truetype(noto_path, size=size)
         except Exception:
-            return ImageFont.load_default()
+            pass
+
+    return ImageFont.load_default()
 
 
 def _sharpness(frame: np.ndarray) -> float:
-    """Variance of the Laplacian — a standard, cheap focus/detail metric."""
+    """Variance of the Laplacian — a standard focus metric."""
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     return cv2.Laplacian(gray, cv2.CV_64F).var()
 
 
 def _pick_best_frame(video_path: str, clip_start: float, clip_end: float) -> Optional[np.ndarray]:
-    """Sample a handful of frames across the clip and return the sharpest one
-    (avoids picking a motion-blurred frame as the thumbnail)."""
+    """Sample candidate frames across the clip and return the sharpest one."""
     cap = cv2.VideoCapture(video_path)
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
 
@@ -50,7 +107,6 @@ def _pick_best_frame(video_path: str, clip_start: float, clip_end: float) -> Opt
 
     best_frame, best_score = None, -1.0
     for i in range(_CANDIDATE_SAMPLES):
-        # Skip the very first/last 10% — those are usually mid-word/mid-fade.
         t = clip_start + duration * (0.12 + 0.76 * i / max(1, _CANDIDATE_SAMPLES - 1))
         cap.set(cv2.CAP_PROP_POS_FRAMES, int(t * fps))
         ret, frame = cap.read()
@@ -71,12 +127,10 @@ def _fit_and_crop(frame: np.ndarray, target_w: int, target_h: int) -> np.ndarray
     src_ratio    = w / h
 
     if src_ratio > target_ratio:
-        # source is wider than target -> crop width
         new_w = int(h * target_ratio)
         x0    = (w - new_w) // 2
         frame = frame[:, x0 : x0 + new_w]
     else:
-        # source is taller/narrower -> crop height
         new_h = int(w / target_ratio)
         y0    = (h - new_h) // 2
         frame = frame[y0 : y0 + new_h, :]
@@ -84,8 +138,8 @@ def _fit_and_crop(frame: np.ndarray, target_w: int, target_h: int) -> np.ndarray
     return cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
 
 
-def _wrap_title(title: str, max_chars: int = 22) -> List[str]:
-    """Word-wrap for longer Shorts titles (10-15 words + hashtags)."""
+def _wrap_title(title: str, max_chars: int = 13) -> List[str]:
+    """Word-wrap for YouTube Shorts thumbnail text."""
     return textwrap.wrap(title, width=max_chars, break_long_words=False) or [title]
 
 
@@ -95,70 +149,82 @@ def generate_thumbnail(
     clip_end: float,
     title_text: str,
     out_path: str,
-    accent_hex: str = "#FFD60A",
+    accent_hex: str = "#FFD700",
 ) -> Optional[str]:
     """
-    Build a 1080x1920 (9:16 vertical) high-CTR thumbnail: sharpest frame from clip,
-    semi-transparent black vignette overlay, vertically & horizontally centered title,
-    bold Nirmala font, black drop-shadow + thick stroke.
+    Build a 1080x1920 (9:16 vertical) high-CTR YouTube Shorts thumbnail:
+    - Upper third placement (y = 15% image height) to keep speaker faces clear.
+    - Massively large text (5.5% image height = ~105px font).
+    - Pure white fill with thick sharp 6px black stroke (no dark box).
     """
     try:
         frame = _pick_best_frame(video_path, clip_start, clip_end)
         if frame is None:
             return None
 
-        # 1. Strictly resize/crop to 1080x1920 (9:16 vertical ratio)
+        # 1. Resize/crop to 1080x1920 (9:16 vertical ratio)
         frame = _fit_and_crop(frame, THUMB_W, THUMB_H)
-        img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)).convert("RGBA")
-
-        # 2. Semi-transparent black overlay (opacity 120/255) for high-contrast vignette
-        overlay = Image.new("RGBA", (THUMB_W, THUMB_H), (0, 0, 0, 120))
-        img = Image.alpha_composite(img, overlay).convert("RGB")
+        img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)).convert("RGB")
 
         draw = ImageDraw.Draw(img)
 
-        # 3. Smart text wrapping so long 10-word Hindi titles don't go off-screen
+        # 2. Clean and wrap Hindi title (max 13 chars per line)
         clean_title = (title_text or "").strip().strip('"').strip("'")
         if not clean_title:
-            clean_title = "🔥 Dekho Kya Hua"
-        lines = _wrap_title(clean_title, max_chars=18)[:4]
+            clean_title = "Dekho Kya Hua"
+        lines = _wrap_title(clean_title, max_chars=13)[:3]
 
-        # 4. Pro text styling using nirmalab.ttf (Bold) with dynamic font sizing
-        font_size = 80 if len(lines) <= 2 else (68 if len(lines) == 3 else 56)
-        font = _load_font(font_size)
-        line_gap = int(font_size * 0.25)
+        # 3. Dynamic Font Size: ~5.5% of THUMB_H (e.g. ~105px for 1920h)
+        base_font_size = int(THUMB_H * 0.055)
+        if len(lines) > 2:
+            base_font_size = int(THUMB_H * 0.048)
 
-        # Measure total block height for vertical centering
+        font = _load_font(base_font_size)
+        stroke_width = max(5, int(THUMB_W * 0.006))  # 6px stroke for 1080w
+
+        # Measure lines to ensure max line width stays within 80% of THUMB_W
+        max_allowed_w = int(THUMB_W * 0.80)
+        line_widths = []
         line_heights = []
+
         for line in lines:
-            bbox = draw.textbbox((0, 0), line, font=font, stroke_width=6)
-            line_heights.append(bbox[3] - bbox[1])
-        block_h = sum(line_heights) + line_gap * (len(lines) - 1)
+            bbox = draw.textbbox((0, 0), line, font=font, stroke_width=stroke_width)
+            lw = bbox[2] - bbox[0]
+            lh = bbox[3] - bbox[1]
+            line_widths.append(lw)
+            line_heights.append(lh)
 
-        # Vertically center the text block
-        y = (THUMB_H - block_h) // 2
+        # Scale down slightly if any line exceeds 80% canvas width
+        max_lw = max(line_widths) if line_widths else max_allowed_w
+        if max_lw > max_allowed_w:
+            scale_factor = max_allowed_w / max_lw
+            base_font_size = int(base_font_size * scale_factor)
+            font = _load_font(base_font_size)
+            line_widths, line_heights = [], []
+            for line in lines:
+                bbox = draw.textbbox((0, 0), line, font=font, stroke_width=stroke_width)
+                line_widths.append(bbox[2] - bbox[0])
+                line_heights.append(bbox[3] - bbox[1])
 
-        # 5. Render drop shadow (x+5, y+5) in Black, then main text in bright Yellow (#FFD700) with stroke_width=6
-        for line, lh in zip(lines, line_heights):
-            bbox = draw.textbbox((0, 0), line, font=font, stroke_width=6)
-            line_w = bbox[2] - bbox[0]
-            x = (THUMB_W - line_w) // 2
+        line_gap = int(base_font_size * 0.25)
 
-            # Black drop shadow (offset +5, +5)
+        # 4. Position text at absolute bottom 15% (85% down canvas, leaving center faces fully visible)
+        start_y = int(THUMB_H * 0.85)
+
+        # 5. Render HD Pure White Text with thick black stroke (NO dark box)
+        y_cursor = start_y
+        for line, lw, lh in zip(lines, line_widths, line_heights):
+            x = (THUMB_W - lw) // 2
+
             draw.text(
-                (x + 5, y + 5), line, font=font,
-                fill="black",
-                stroke_width=6,
+                (x, y_cursor),
+                line,
+                font=font,
+                fill="white",
+                stroke_width=stroke_width,
                 stroke_fill="black",
             )
-            # Main text (bright Yellow with thick black stroke)
-            draw.text(
-                (x, y), line, font=font,
-                fill="#FFD700",
-                stroke_width=6,
-                stroke_fill="black",
-            )
-            y += lh + line_gap
+            y_cursor += lh + line_gap
 
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
         img.save(out_path, "JPEG", quality=95)

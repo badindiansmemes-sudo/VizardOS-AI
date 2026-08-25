@@ -172,21 +172,14 @@ def build_ass_subtitles(
     output_path: str,
     use_emoji: bool = True,
     max_chars_per_line: int = 32,
+    enable_ai_hook: bool = False,
 ) -> str:
     """
     Write an ASS subtitle file from transcript segments.
-
-    Args:
-        segments: Output of clipper.get_clip_segments() — timestamps are
-                  already re-zeroed relative to the clip start.
-        output_path: Where to write the .ass file.
-        use_emoji: Whether to append emoji to matching words.
-        max_chars_per_line: Wrap text at this width.
-
-    Returns:
-        Absolute path to the written .ass file.
     """
     lines = [ASS_HEADER]
+    if enable_ai_hook:
+        lines.append(f"Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{{\\fscx110\\fscy110\\c&H0000FFFF&}}🔥 WAIT FOR THE END...")
 
     for seg in segments:
         text = seg["text"].strip()
@@ -235,13 +228,10 @@ Style: Word,{font},96,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,1
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """.format(rx=ASS_PLAY_RES_X, ry=ASS_PLAY_RES_Y, font=ASS_FONT)
 
-# Words-per-caption-beat — 1 keeps every word huge & isolated (max punch),
-# 2 groups pairs so faster speech doesn't flicker distractingly.
-WORDS_PER_BEAT = 2
-
-# Pop-in animation: scale from 70% -> 112% -> 100% over the word's own
-# duration (clamped so very short words still get a visible pop).
-_POP_MS = 90
+# Words-per-caption-beat — 4 groups words into natural 3-5 word phrases
+# preventing fast-flashing single-word subtitles on rapid speech.
+WORDS_PER_BEAT = 4
+MIN_BEAT_DURATION = 1.2  # minimum on-screen display duration (seconds)
 
 
 def _clean_word(word: str) -> str:
@@ -254,22 +244,22 @@ def build_word_highlight_subtitles(
     output_path: str,
     use_emoji: bool = True,
     words_per_beat: int = WORDS_PER_BEAT,
+    max_chars_per_line: int = 18,
+    enable_ai_hook: bool = False,
 ) -> str:
     """
-    Write an ASS file where each Dialogue event shows `words_per_beat` words
-    (default 2), timed exactly to their own start/end from Whisper's
-    word-level timestamps, with a scale "pop" animation on entry and a
-    bright accent colour — the karaoke-caption look viewers now expect on
-    Shorts/Reels.
+    Write an ASS file grouping words into comfortable 3-5 word phrases (words_per_beat=4),
+    ensuring a minimum 1.2s on-screen duration per phrase with proper 9:16 line wrapping.
 
     Args:
         segments: Output of clipper.get_clip_segments() (or
                    jump_cutter.remap_segments() if jump-cuts ran) —
                    word timestamps must already be clip-relative.
         output_path: Where to write the .ass file.
-        use_emoji: Append a matching emoji to a beat if any of its words hit
-                   the EMOJI_MAP.
-        words_per_beat: How many words share one on-screen caption "beat".
+        use_emoji: Append a matching emoji to a phrase if any of its words hit EMOJI_MAP.
+        words_per_beat: How many words share one on-screen caption phrase (default 4).
+        max_chars_per_line: Line width limit for 9:16 vertical ratio (default 18).
+        enable_ai_hook: If True, adds a 2s hook at the start.
 
     Returns:
         Absolute path to the written .ass file.
@@ -280,16 +270,25 @@ def build_word_highlight_subtitles(
         all_words.extend(seg.get("words", []))
 
     lines = [WORD_HIGHLIGHT_HEADER]
+    total_words = len(all_words)
 
-    for i in range(0, len(all_words), words_per_beat):
+    for i in range(0, total_words, words_per_beat):
         beat = all_words[i : i + words_per_beat]
         if not beat:
             continue
 
         beat_start = beat[0]["start"]
         beat_end   = beat[-1]["end"]
-        if beat_end <= beat_start:
-            beat_end = beat_start + 0.25   # guard against zero-length beats
+
+        # Minimum on-screen duration check (1.2s)
+        if beat_end - beat_start < MIN_BEAT_DURATION:
+            beat_end = beat_start + MIN_BEAT_DURATION
+
+        # Guard against overlapping into the next phrase's start time
+        if i + words_per_beat < total_words:
+            next_start = all_words[i + words_per_beat]["start"]
+            if beat_end > next_start:
+                beat_end = max(beat_start + 0.5, next_start)
 
         text = " ".join(_clean_word(w["word"]) for w in beat if w["word"].strip())
         if not text:
@@ -299,25 +298,30 @@ def build_word_highlight_subtitles(
         if use_emoji:
             text = _inject_emoji(text)
 
+        # Word wrap for 9:16 vertical ratio (max 18 chars per line)
+        wrapped_text = _wrap(text, width=max_chars_per_line)
+        wrapped_escaped = wrapped_text.replace("{", "\\{").replace("}", "\\}")
+
         anim = "{\\fscx50\\fscy50\\t(0,80,\\fscx100\\fscy100)}"
 
         line = (
             f"Dialogue: 0,{_ts(beat_start)},{_ts(beat_end)},"
-            f"Word,,0,0,0,,{anim}{text}"
+            f"Word,,0,0,0,,{anim}{wrapped_escaped}"
         )
         lines.append(line)
 
     return _write_ass_file("\n".join(lines), output_path)
 
 
-def _wrap(text: str, width: int) -> str:
+def _wrap(text: str, width: int = 18) -> str:
     """Wrap text at word boundaries, inserting ASS hard line break \\N."""
     words = text.split()
     current, result = [], []
     length = 0
     for word in words:
         if length + len(word) + (1 if current else 0) > width:
-            result.append(" ".join(current))
+            if current:
+                result.append(" ".join(current))
             current = [word]
             length = len(word)
         else:
