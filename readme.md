@@ -17,6 +17,20 @@ Equipped with an **Omni-Provider Fallback Waterfall**, VizardOS-AI routes transc
 
 ---
 
+## 📺 Live Output & Sample Preview
+
+Below is a direct sample short produced by **VizardOS-AI** — demonstrating dynamic 9:16 vertical subject framing, context-aware Pexels vertical B-roll split-screen, MrBeast-style animated captions, and Anti-Copyright camouflage:
+
+> 🎬 **Sample Output Video**: [`demo/sample_output.mp4`](file:///d:/vizard.ai%20%28cut%20from%20full%20videos%20into%20short%29/demo/sample_output.mp4) (Click to play / download sample video)
+
+<p align="center">
+  <a href="demo/sample_output.mp4">
+    <img src="https://img.shields.io/badge/▶️_Watch_Full_Sample_Video-demo/sample_output.mp4-red?style=for-the-badge&logo=youtube" alt="Watch Sample Video"/>
+  </a>
+</p>
+
+---
+
 ## 🔥 Key Features
 
 ### 🛡️ Anti-Copyright "God Mode" (Monetization Safe)
